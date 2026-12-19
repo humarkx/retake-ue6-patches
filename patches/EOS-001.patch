@@ -1,0 +1,141 @@
+diff --git a/Engine/Plugins/MetaHuman/MetaHumanSDK/Source/MetaHumanSDKEditor/Private/Cloud/MetaHumanCloudAuthentication.cpp b/Engine/Plugins/MetaHuman/MetaHumanSDK/Source/MetaHumanSDKEditor/Private/Cloud/MetaHumanCloudAuthentication.cpp
+index d0e179c302677d1dbad7ac4c19eb1a8815b40b2c..d24c305898a804a21c2ae7f4ffd8b7f25f476a41 100644
+--- a/Engine/Plugins/MetaHuman/MetaHumanSDK/Source/MetaHumanSDKEditor/Private/Cloud/MetaHumanCloudAuthentication.cpp
++++ b/Engine/Plugins/MetaHuman/MetaHumanSDK/Source/MetaHumanSDKEditor/Private/Cloud/MetaHumanCloudAuthentication.cpp
+@@ -441,7 +441,7 @@ namespace UE::MetaHuman::Authentication
+ 		if (!UserEmail.IsEmpty() && !Password.IsEmpty())
+ 		{
+ 			UE_LOGFMT(LogMetaHumanAuth, Display, "Logging in user from set CVars");
+-			Credentials.Type = EOS_ELoginCredentialType::EOS_LCT_Password;
++			Credentials.Type = EOS_ELoginCredentialType::EOS_LCT_Password_DEPRECATED;
+ 			Credentials.Id = reinterpret_cast<const char*>(Utf8UserEmail.Get());
+ 			Credentials.Token = reinterpret_cast<const char*>(Utf8Password.Get());
+ 			CallbackContext->bDeletePersistentAuthOnLogout = false;
+diff --git a/Engine/Plugins/Online/EOSShared/Source/EOSShared/Private/EOSShared.cpp b/Engine/Plugins/Online/EOSShared/Source/EOSShared/Private/EOSShared.cpp
+index 3c69dc31f68847f144439ce17a0d5e353314a6b8..fb61486a05863bb1c1e8e4a6bfc7d0b2abe70aba 100644
+--- a/Engine/Plugins/Online/EOSShared/Source/EOSShared/Private/EOSShared.cpp
++++ b/Engine/Plugins/Online/EOSShared/Source/EOSShared/Private/EOSShared.cpp
+@@ -200,7 +200,7 @@ const TCHAR* LexToString(const EOS_ELoginCredentialType LoginCredentialType)
+ {
+ 	switch (LoginCredentialType)
+ 	{
+-		case EOS_ELoginCredentialType::EOS_LCT_Password:		return TEXT("Password");
++		case EOS_ELoginCredentialType::EOS_LCT_Password_DEPRECATED:	return TEXT("Password");
+ 		case EOS_ELoginCredentialType::EOS_LCT_ExchangeCode:	return TEXT("ExchangeCode");
+ 		case EOS_ELoginCredentialType::EOS_LCT_PersistentAuth:	return TEXT("PersistentAuth");
+ 		case EOS_ELoginCredentialType::EOS_LCT_DeviceCode:		return TEXT("DeviceCode");
+@@ -412,7 +412,7 @@ bool LexFromString(EOS_ELoginCredentialType& OutEnum, const TCHAR* InString)
+ 	}
+ 	else if (FCString::Stricmp(InString, TEXT("Password")) == 0)
+ 	{
+-		OutEnum = EOS_ELoginCredentialType::EOS_LCT_Password;
++		OutEnum = EOS_ELoginCredentialType::EOS_LCT_Password_DEPRECATED;
+ 	}
+ 	else if (FCString::Stricmp(InString, TEXT("Developer")) == 0)
+ 	{
+diff --git a/Engine/Plugins/Online/OnlineServicesEOS/Source/Private/Online/AuthEOS.cpp b/Engine/Plugins/Online/OnlineServicesEOS/Source/Private/Online/AuthEOS.cpp
+index 5dd150ad12ba7d28306aee55f95a8d7724b3b0bb..df51cebccf136f773c55e6c85689d72c06c4c4be 100644
+--- a/Engine/Plugins/Online/OnlineServicesEOS/Source/Private/Online/AuthEOS.cpp
++++ b/Engine/Plugins/Online/OnlineServicesEOS/Source/Private/Online/AuthEOS.cpp
+@@ -360,8 +360,8 @@ TOnlineAsyncOpHandle<FAuthLinkAccount> FAuthEOS::LinkAccount(FAuthLinkAccount::P
+ 		if (Data->ResultCode == EOS_EResult::EOS_Success)
+ 		{
+ 			// Only first-party titles reach EOS_Auth_LinkAccount with platform integration enabled.
+-			AddEpicAccountIdMapping(Data->SelectedAccountId, InAsyncOp.GetParams().PlatformUserId);
+-			InAsyncOp.Data.Set<EOS_EpicAccountId>(UE_ONLINE_AUTH_EOS_SELECTED_ACCOUNT_ID_KEY_NAME, Data->SelectedAccountId);
++			AddEpicAccountIdMapping(Data->LocalUserId, InAsyncOp.GetParams().PlatformUserId);
++			InAsyncOp.Data.Set<EOS_EpicAccountId>(UE_ONLINE_AUTH_EOS_SELECTED_ACCOUNT_ID_KEY_NAME, Data->LocalUserId);
+ 		}
+ 		else
+ 		{
+diff --git a/Engine/Plugins/Online/OnlineServicesEpicAccount/Source/OnlineServicesEpicAccount/Private/Online/AuthEpicAccount.cpp b/Engine/Plugins/Online/OnlineServicesEpicAccount/Source/OnlineServicesEpicAccount/Private/Online/AuthEpicAccount.cpp
+index 114c3c935b91186e2bfc16df1439fc78f93e2e89..b56363a07adcce1e90def12bb202ae78a6399c88 100644
+--- a/Engine/Plugins/Online/OnlineServicesEpicAccount/Source/OnlineServicesEpicAccount/Private/Online/AuthEpicAccount.cpp
++++ b/Engine/Plugins/Online/OnlineServicesEpicAccount/Source/OnlineServicesEpicAccount/Private/Online/AuthEpicAccount.cpp
+@@ -348,7 +348,7 @@ TOnlineAsyncOpHandle<FAuthLinkAccount> FAuthEpicAccount::LinkAccount(FAuthLinkAc
+ 
+ 		if (Data->ResultCode == EOS_EResult::EOS_Success)
+ 		{
+-			InAsyncOp.Data.Set<EOS_EpicAccountId>(UE_ONLINE_AUTH_EOS_SELECTED_ACCOUNT_ID_KEY_NAME, Data->SelectedAccountId);
++			InAsyncOp.Data.Set<EOS_EpicAccountId>(UE_ONLINE_AUTH_EOS_SELECTED_ACCOUNT_ID_KEY_NAME, Data->LocalUserId);
+ 		}
+ 		else
+ 		{
+diff --git a/Engine/Plugins/Online/OnlineServicesEpicCommon/Source/OnlineServicesEpicCommon/Private/Online/EOSAuthLoginOptionsCommon.cpp b/Engine/Plugins/Online/OnlineServicesEpicCommon/Source/OnlineServicesEpicCommon/Private/Online/EOSAuthLoginOptionsCommon.cpp
+index 0fef5c76f7261a342c2b78f76f6453aefe9e2263..53aa4f14de9306b93d920a69ea8d631ffcc93f86 100644
+--- a/Engine/Plugins/Online/OnlineServicesEpicCommon/Source/OnlineServicesEpicCommon/Private/Online/EOSAuthLoginOptionsCommon.cpp
++++ b/Engine/Plugins/Online/OnlineServicesEpicCommon/Source/OnlineServicesEpicCommon/Private/Online/EOSAuthLoginOptionsCommon.cpp
+@@ -16,14 +16,14 @@ namespace CompatibilityLoginCredentialsType
+ const FEOSAuthTranslationTraits* FEOSAuthLoginOptionsCommon::GetLoginTranslatorTraits(FName Name)
+ {
+ 	static const TMap<FName, FEOSAuthTranslationTraits> SupportedLoginTranslatorTraits = {
+-		{ LoginCredentialsType::Password, { EOS_ELoginCredentialType::EOS_LCT_Password, EEOSAuthTranslationFlags::SetId | EEOSAuthTranslationFlags::SetTokenFromString } },
++		{ LoginCredentialsType::Password, { EOS_ELoginCredentialType::EOS_LCT_Password_DEPRECATED, EEOSAuthTranslationFlags::SetId | EEOSAuthTranslationFlags::SetTokenFromString } },
+ 		{ LoginCredentialsType::ExchangeCode, { EOS_ELoginCredentialType::EOS_LCT_ExchangeCode, EEOSAuthTranslationFlags::SetTokenFromString } },
+ 		{ LoginCredentialsType::PersistentAuth, { EOS_ELoginCredentialType::EOS_LCT_PersistentAuth, EEOSAuthTranslationFlags::None } },
+ 		{ LoginCredentialsType::Developer, { EOS_ELoginCredentialType::EOS_LCT_Developer, EEOSAuthTranslationFlags::SetId | EEOSAuthTranslationFlags::SetTokenFromString } },
+ 		{ LoginCredentialsType::RefreshToken, { EOS_ELoginCredentialType::EOS_LCT_RefreshToken, EEOSAuthTranslationFlags::SetTokenFromString } },
+ 		{ LoginCredentialsType::AccountPortal, { EOS_ELoginCredentialType::EOS_LCT_AccountPortal, EEOSAuthTranslationFlags::SetId | EEOSAuthTranslationFlags::SetTokenFromString } },
+ 		{ LoginCredentialsType::ExternalAuth, { EOS_ELoginCredentialType::EOS_LCT_ExternalAuth, EEOSAuthTranslationFlags::SetTokenFromExternalAuth } },
+-		{ CompatibilityLoginCredentialsType::Password, { EOS_ELoginCredentialType::EOS_LCT_Password, EEOSAuthTranslationFlags::SetId | EEOSAuthTranslationFlags::SetTokenFromString } },
++		{ CompatibilityLoginCredentialsType::Password, { EOS_ELoginCredentialType::EOS_LCT_Password_DEPRECATED, EEOSAuthTranslationFlags::SetId | EEOSAuthTranslationFlags::SetTokenFromString } },
+ 		{ CompatibilityLoginCredentialsType::Developer, { EOS_ELoginCredentialType::EOS_LCT_Developer, EEOSAuthTranslationFlags::SetId | EEOSAuthTranslationFlags::SetTokenFromString } },
+ 	};
+ 
+@@ -94,8 +94,8 @@ FEOSAuthLoginOptionsCommon& FEOSAuthLoginOptionsCommon::operator=(FEOSAuthLoginO
+ FEOSAuthLoginOptionsCommon::FEOSAuthLoginOptionsCommon()
+ {
+ 	// EOS_Auth_LoginOptions init
+-	UE_EOS_CHECK_API_MISMATCH(EOS_AUTH_LOGIN_API_LATEST, 3);
+-	ApiVersion = 3;
++	UE_EOS_CHECK_API_MISMATCH(EOS_AUTH_LOGIN_API_LATEST, 4);
++	ApiVersion = 4;
+ 	Credentials = &CredentialsData;
+ 	ScopeFlags = EOS_EAuthScopeFlags::EOS_AS_NoFlags;
+ 	LoginFlags = 0;
+@@ -105,7 +105,7 @@ FEOSAuthLoginOptionsCommon::FEOSAuthLoginOptionsCommon()
+ 	CredentialsData.ApiVersion = 4;
+ 	CredentialsData.Id = nullptr;
+ 	CredentialsData.Token = nullptr;
+-	CredentialsData.Type = EOS_ELoginCredentialType::EOS_LCT_Password;
++	CredentialsData.Type = EOS_ELoginCredentialType::EOS_LCT_Password_DEPRECATED;
+ 	CredentialsData.SystemAuthCredentialsOptions = nullptr;
+ 	CredentialsData.ExternalType = EOS_EExternalCredentialType::EOS_ECT_EPIC;
+ }
+diff --git a/Engine/Plugins/Online/OnlineServicesEpicCommon/Source/OnlineServicesEpicCommon/Public/Online/EOSAuthLoginOptionsCommon.h b/Engine/Plugins/Online/OnlineServicesEpicCommon/Source/OnlineServicesEpicCommon/Public/Online/EOSAuthLoginOptionsCommon.h
+index 93b00387d86aa0e2c0b4b9546dff9157dbaab284..3d15618dade9c31acf0803644e5950a200630693 100644
+--- a/Engine/Plugins/Online/OnlineServicesEpicCommon/Source/OnlineServicesEpicCommon/Public/Online/EOSAuthLoginOptionsCommon.h
++++ b/Engine/Plugins/Online/OnlineServicesEpicCommon/Source/OnlineServicesEpicCommon/Public/Online/EOSAuthLoginOptionsCommon.h
+@@ -25,7 +25,7 @@ ENUM_CLASS_FLAGS(EEOSAuthTranslationFlags);
+ 
+ struct FEOSAuthTranslationTraits
+ {
+-	EOS_ELoginCredentialType Type = EOS_ELoginCredentialType::EOS_LCT_Password;
++	EOS_ELoginCredentialType Type = EOS_ELoginCredentialType::EOS_LCT_Password_DEPRECATED;
+ 	EEOSAuthTranslationFlags Flags = EEOSAuthTranslationFlags::None;
+ };
+ 
+diff --git a/Engine/Plugins/Online/OnlineSubsystemEOS/Source/OnlineSubsystemEOS/Private/UserManagerEOS.cpp b/Engine/Plugins/Online/OnlineSubsystemEOS/Source/OnlineSubsystemEOS/Private/UserManagerEOS.cpp
+index 3528be5c1134ce81e45f8ddda2913c90b456a5f8..6e456def1a77e6c9f1bb7becbe61d6a88b45367d 100644
+--- a/Engine/Plugins/Online/OnlineSubsystemEOS/Source/OnlineSubsystemEOS/Private/UserManagerEOS.cpp
++++ b/Engine/Plugins/Online/OnlineSubsystemEOS/Source/OnlineSubsystemEOS/Private/UserManagerEOS.cpp
+@@ -209,7 +209,7 @@ bool ToEOS_ELoginCredentialType(const FString& InTypeStr, EOS_ELoginCredentialTy
+ 	else if (InTypeStr == TEXT("password"))
+ 	{
+ 		// This is using a direct username / password. Restricted and not generally available.
+-		OutType = EOS_ELoginCredentialType::EOS_LCT_Password;
++		OutType = EOS_ELoginCredentialType::EOS_LCT_Password_DEPRECATED;
+ 	}
+ 	else if (InTypeStr == TEXT("accountportal"))
+ 	{
+@@ -875,8 +875,8 @@ void FUserManagerEOS::CallEOSAuthLogin(int32 LocalUserNum, const FOnlineAccountC
+ 
+ 	// We start preparing the Login call
+ 	EOS_Auth_LoginOptions LoginOptions = { };
+-	LoginOptions.ApiVersion = 3;
+-	UE_EOS_CHECK_API_MISMATCH(EOS_AUTH_LOGIN_API_LATEST, 3);
++	LoginOptions.ApiVersion = 4;
++	UE_EOS_CHECK_API_MISMATCH(EOS_AUTH_LOGIN_API_LATEST, 4);
+ 	LoginOptions.ScopeFlags = GetAuthScopeFlags();
+ 	LoginOptions.Credentials = &EOSCredentials;
+ 

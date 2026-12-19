@@ -1,0 +1,433 @@
+diff --git a/Engine/Shaders/Private/VirtualShadowMaps/VirtualShadowMapFirstPersonStableShadow.usf b/Engine/Shaders/Private/VirtualShadowMaps/VirtualShadowMapFirstPersonStableShadow.usf
+new file mode 100644
+index 0000000000000000000000000000000000000000..238134668dbda2d55f26b7fb0a15dccfc89a4e1d
+--- /dev/null
++++ b/Engine/Shaders/Private/VirtualShadowMaps/VirtualShadowMapFirstPersonStableShadow.usf
+@@ -0,0 +1,101 @@
++// Copyright Epic Games, Inc. All Rights Reserved.
++
++/*=============================================================================
++	VirtualShadowMapFirstPersonStableShadow.usf:
++	Retake VSM-001. One directional light visibility for all first-person
++	pixels of a view (r.FirstPerson.Shadow.StableDirectional).
++
++	A first-person pixel sits close to the eye, and SMRT ray length scales with
++	eye distance, so its rays are too short to soften a canopy's shadow and
++	every step toggles the hard leaf pattern on the view model. Instead, one
++	thread group averages the world clipmap over a fixed disc around the camera
++	and blends the result with the previous frame's;
++	VirtualShadowMapProjection.usf hands that value to every first-person pixel.
++=============================================================================*/
++
++#include "../Common.ush"
++#include "VirtualShadowMapProjectionCommon.ush"
++
++#ifndef THREADGROUP_SIZE
++#define THREADGROUP_SIZE 64
++#endif
++
++#define SAMPLES_PER_THREAD 4
++#define SAMPLE_COUNT (THREADGROUP_SIZE * SAMPLES_PER_THREAD)
++
++// Golden angle in radians: consecutive samples of the spiral never line up.
++#define GOLDEN_ANGLE 2.39996323f
++
++// Used for the subsurface transmission term only, and only before any sample has been shadowed.
++#define DEFAULT_OCCLUDER_DISTANCE 1000.0f
++
++// Orthogonal axes of the sampling disc, perpendicular to the light and scaled by its radius.
++float3 DiscAxisX;
++float3 DiscAxisY;
++int VirtualShadowMapId;
++// Weight of the previous value: 0 restarts (no history, camera cut or jump), otherwise exp(-ElapsedSeconds / SmoothingTime).
++float HistoryWeight;
++
++// [0].x = visibility (1 lit, 0 shadowed), [0].y = mean occluder distance of the shadowed samples
++RWStructuredBuffer<float4> OutStableShadow;
++
++groupshared float4 SharedSums[THREADGROUP_SIZE];
++
++[numthreads(THREADGROUP_SIZE, 1, 1)]
++void FirstPersonStableShadowCS(uint GroupIndex : SV_GroupIndex)
++{
++	const float3 CameraTranslatedWorld = View.TranslatedWorldCameraOrigin;
++
++	// x = lit samples, y = valid samples, z = summed occluder distance, w = shadowed samples
++	float4 Sums = float4(0.0f, 0.0f, 0.0f, 0.0f);
++	for (uint Step = 0; Step < SAMPLES_PER_THREAD; ++Step)
++	{
++		// Fixed golden-angle spiral with even area density: a still camera always gets the same value.
++		const uint SampleIndex = GroupIndex + Step * THREADGROUP_SIZE;
++		const float SampleRadius = sqrt((float(SampleIndex) + 0.5f) / float(SAMPLE_COUNT));
++		float SinAngle;
++		float CosAngle;
++		sincos(float(SampleIndex) * GOLDEN_ANGLE, SinAngle, CosAngle);
++		const float3 SamplePosition = CameraTranslatedWorld + (DiscAxisX * CosAngle + DiscAxisY * SinAngle) * SampleRadius;
++
++		// Plain depth test: deterministic, and no ray to tune for a point in mid-air. Unmapped pages fall back to the next
++		// coarser mapped clipmap level, so masked foliage is included wherever the clipmap has data.
++		const FVirtualShadowMapSampleResult ShadowSample = SampleVirtualShadowMapDirectional(VirtualShadowMapId, SamplePosition);
++		if (ShadowSample.bValid)
++		{
++			Sums.x += ShadowSample.ShadowFactor;
++			Sums.y += 1.0f;
++			if (ShadowSample.ShadowFactor < 1.0f)
++			{
++				Sums.z += ShadowSample.OccluderDistance;
++				Sums.w += 1.0f;
++			}
++		}
++	}
++
++	SharedSums[GroupIndex] = Sums;
++	GroupMemoryBarrierWithGroupSync();
++
++	if (GroupIndex == 0)
++	{
++		float4 Total = float4(0.0f, 0.0f, 0.0f, 0.0f);
++		for (uint ThreadIndex = 0; ThreadIndex < THREADGROUP_SIZE; ++ThreadIndex)
++		{
++			Total += SharedSums[ThreadIndex];
++		}
++
++		// No mapped page anywhere on the disc reads as lit, as the per-pixel lookup does.
++		float Visibility = Total.y > 0.0f ? Total.x / Total.y : 1.0f;
++		float OccluderDistance = Total.w > 0.0f ? Total.z / Total.w : DEFAULT_OCCLUDER_DISTANCE;
++
++		// A new buffer is uninitialised, so the history is only read when it is used.
++		if (HistoryWeight > 0.0f)
++		{
++			const float4 History = OutStableShadow[0];
++			Visibility = lerp(Visibility, History.x, HistoryWeight);
++			OccluderDistance = Total.w > 0.0f ? OccluderDistance : History.y;
++		}
++
++		OutStableShadow[0] = float4(Visibility, OccluderDistance, 0.0f, 0.0f);
++	}
++}
+diff --git a/Engine/Shaders/Private/VirtualShadowMaps/VirtualShadowMapProjection.usf b/Engine/Shaders/Private/VirtualShadowMaps/VirtualShadowMapProjection.usf
+index 896099aca1ae46553ae22f5a6012735ae6fd59f1..14a050f6ff0cefc381665344a894783092a6352e 100644
+--- a/Engine/Shaders/Private/VirtualShadowMaps/VirtualShadowMapProjection.usf
++++ b/Engine/Shaders/Private/VirtualShadowMaps/VirtualShadowMapProjection.usf
+@@ -309,6 +309,13 @@ RWTexture2D<uint4> OutVisualizationPackedDataB;
+ int FirstPersonVirtualShadowMapId;
+ #endif
+ 
++// Retake VSM-001: one directional light visibility shared by every first-person pixel of the view, written once per frame by
++// VirtualShadowMapFirstPersonStableShadow.usf (x = visibility, y = occluder distance). See r.FirstPerson.Shadow.StableDirectional.
++#ifndef FLAG_FIRST_PERSON_STABLE_SHADOW
++#define FLAG_FIRST_PERSON_STABLE_SHADOW 0u
++#endif
++StructuredBuffer<float4> FirstPersonStableShadow;
++
+ // Type of input data consume by the page allocation (i.e., data read from the source buffer: Gbuffer, HairStrands data, ...)
+ #define INPUT_TYPE_GBUFFER 0
+ #define INPUT_TYPE_HAIRSTRANDS 1
+@@ -331,6 +338,13 @@ FVirtualShadowMapSampleResult ProjectLight(
+ 
+ 	const bool bIsHairInput = InputType == INPUT_TYPE_HAIRSTRANDS;
+ 
++#if DIRECTIONAL_LIGHT
++	// Retake VSM-001: first-person pixels take the stable per-view value instead of their own world shadow lookup.
++	const bool bStableFirstPersonShadow = ((Flags & FLAG_FIRST_PERSON_STABLE_SHADOW) != 0u) && ShadingInfo.bIsFirstPerson && !bIsHairInput;
++#else
++	const bool bStableFirstPersonShadow = false;
++#endif
++
+ 	bool bBackfaceCull = (bCullBackfacingPixels > 0) && !bIsHairInput && !ShadingInfo.bDisableBackFaceCulling;
+ #if VISUALIZE_OUTPUT
+ 	// Modes more related to the shadow depth rendering don't want to see the projection culling
+@@ -403,7 +417,7 @@ FVirtualShadowMapSampleResult ProjectLight(
+ 		// depth buffer contains fully opaque depth, which create false positive intersection resulting in wrong self shadowing)
+ 		// PCSS uses a simple depth bias and doesn't cast screen rays
+ 		float SMRTRayOffset = ScreenRayLengthWorld;
+-		if (!bPCSSEnabled && !bIsHairInput && !ShadingInfo.bIsSubsurface)
++		if (!bPCSSEnabled && !bIsHairInput && !ShadingInfo.bIsSubsurface && !bStableFirstPersonShadow)
+ 		{
+ 			if (ScreenRayLengthWorld > 0.0f)
+ 			{
+@@ -430,8 +444,22 @@ FVirtualShadowMapSampleResult ProjectLight(
+ 		}
+ 
+ 		bool bFullyShadowed = false;
++
++		// Retake VSM-001: a first-person pixel sits close to the eye (first-person scale pulls it closer still) and SMRT ray
++		// length scales with eye distance, so its rays are far too short for a canopy's soft penumbra and every step toggles
++		// the hard leaf pattern across the view model. Use the per-view value averaged around the eye; skip the lookups below.
++		BRANCH
++		if (bStableFirstPersonShadow)
++		{
++			const float4 StableShadow = FirstPersonStableShadow[0];
++			Result.bValid = true;
++			Result.ShadowFactor = StableShadow.x;
++			Result.OccluderDistance = StableShadow.y;
++		}
++
+ 		#if PREFILTERED_DISTANT_CLIPMAP
+ 		IF_UBERSHADER(bPrefilteredDistantClipmap)
++		if (!bStableFirstPersonShadow)
+ 		{
+ 			// Sample the perfiltered distant SM first and early out if that is already producing fully shadowed samples.
+ 			// TODO: reuse the mapped clipmap search (create some intermediate struct that can be passed between them?)
+@@ -440,7 +468,7 @@ FVirtualShadowMapSampleResult ProjectLight(
+ 		}
+ 		#endif // PREFILTERED_DISTANT_CLIPMAP
+ 
+-		if (!bFullyShadowed)
++		if (!bFullyShadowed && !bStableFirstPersonShadow)
+ 		{
+ 			FVirtualShadowMapSampleResult SmrtResult = InitVirtualShadowMapSampleResult();
+ 
+diff --git a/Engine/Source/Runtime/Renderer/Private/VirtualShadowMaps/VirtualShadowMapCacheManager.h b/Engine/Source/Runtime/Renderer/Private/VirtualShadowMaps/VirtualShadowMapCacheManager.h
+index d4be024e6ada33b0a26549f54eeb7d6d7dd64fe7..90c853ce55e99a62fdf3246898f49ffb9c51ffb9 100644
+--- a/Engine/Source/Runtime/Renderer/Private/VirtualShadowMaps/VirtualShadowMapCacheManager.h
++++ b/Engine/Source/Runtime/Renderer/Private/VirtualShadowMaps/VirtualShadowMapCacheManager.h
+@@ -192,6 +192,12 @@ public:
+ 	// This tracks the last "rendered frame" the light was active
+ 	uint32 LastReferencedFrameNumber = 0;
+ 
++	// Retake VSM-001: the smoothed directional light visibility shared by this view's first-person pixels (one float4, written by
++	// VirtualShadowMapFirstPersonStableShadow.usf) and when it was last updated. Only used by clipmap entries.
++	TRefCountPtr<FRDGPooledBuffer> FirstPersonStableShadow;
++	uint32 FirstPersonStableShadowFrameNumber = 0;
++	double FirstPersonStableShadowRealTimeSeconds = 0.0;
++
+ 	// Primitives that have been rendered (not culled) the previous frame, when a primitive transitions from being culled to not it must be rendered into the VSM
+ 	// Key culling reasons are small size or distance cutoff.
+ 	TBitArray<> RenderedPrimitives;
+diff --git a/Engine/Source/Runtime/Renderer/Private/VirtualShadowMaps/VirtualShadowMapProjection.cpp b/Engine/Source/Runtime/Renderer/Private/VirtualShadowMaps/VirtualShadowMapProjection.cpp
+index d294b4fd087cb35214b617c65aacf5040b7c8168..d3bf4fc815e23d9cf87f51a9ed8b8d065130c15e 100644
+--- a/Engine/Source/Runtime/Renderer/Private/VirtualShadowMaps/VirtualShadowMapProjection.cpp
++++ b/Engine/Source/Runtime/Renderer/Private/VirtualShadowMaps/VirtualShadowMapProjection.cpp
+@@ -78,6 +78,32 @@ static TAutoConsoleVariable<int32> CVarSubsurfaceShadowMinSourceAngle(
+ 	ECVF_RenderThreadSafe
+ );
+ 
++// Retake VSM-001: stable directional light shadow on first-person pixels.
++static TAutoConsoleVariable<int32> CVarFirstPersonStableDirectionalShadow(
++	TEXT("r.FirstPerson.Shadow.StableDirectional"),
++	1,
++	TEXT("Gives every first-person pixel of a view one directional light virtual shadow map factor instead of its own per-pixel lookup.\n")
++	TEXT("The factor averages the world virtual shadow map over a disc around the camera (r.FirstPerson.Shadow.StableDirectional.Radius) ")
++	TEXT("and is smoothed over time (r.FirstPerson.Shadow.StableDirectional.SmoothingTime), so dappled light through foliage no longer ")
++	TEXT("flickers on the first-person view model. Local lights, non-first-person pixels and first-person self shadows are unchanged.\n")
++	TEXT("0 = per-pixel lookup (engine behaviour), 1 = stable per-view factor (default)."),
++	ECVF_RenderThreadSafe
++);
++
++static TAutoConsoleVariable<float> CVarFirstPersonStableDirectionalShadowRadius(
++	TEXT("r.FirstPerson.Shadow.StableDirectional.Radius"),
++	30.0f,
++	TEXT("Radius in cm of the disc, perpendicular to the light and centred on the camera, over which the first-person directional shadow is averaged."),
++	ECVF_RenderThreadSafe
++);
++
++static TAutoConsoleVariable<float> CVarFirstPersonStableDirectionalShadowSmoothingTime(
++	TEXT("r.FirstPerson.Shadow.StableDirectional.SmoothingTime"),
++	0.15f,
++	TEXT("Time constant in seconds of the exponential blend applied to the first-person directional shadow factor. 0 = no temporal smoothing."),
++	ECVF_RenderThreadSafe
++);
++
+ extern TAutoConsoleVariable<float> CVarMaxDOFResolutionBias;
+ extern bool GVirtualShadowMapPrefilteredDistantProjectEnable;
+ 
+@@ -345,6 +371,7 @@ class FVirtualShadowMapProjectionCS : public FVirtualShadowMapGlobalShader
+ 	static constexpr uint32 FlagPCSS                      = 1u << 10;
+ 	static constexpr uint32 FlagScaledResolution          = 1u << 11;
+ 	static constexpr uint32 FlagVisualizeNaniteOverdraw   = 1u << 12;
++	static constexpr uint32 FlagFirstPersonStableShadow   = 1u << 13; // Retake VSM-001
+ 
+ 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+ 		SHADER_PARAMETER_STRUCT_INCLUDE(FVirtualShadowMapSamplingParameters, SamplingParameters)
+@@ -373,6 +400,8 @@ class FVirtualShadowMapProjectionCS : public FVirtualShadowMapGlobalShader
+ 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D, OutDirectShadowMask)
+ 		// First Person shadow parameters
+ 		SHADER_PARAMETER(int32, FirstPersonVirtualShadowMapId)		
++		// Retake VSM-001: per-view first-person directional shadow (see FlagFirstPersonStableShadow)
++		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FirstPersonStableShadow)
+ 		// Visualization output
+ 		SHADER_PARAMETER(int32, VisualizeModeId)
+ 		SHADER_PARAMETER(int32, VisualizeVirtualShadowMapId)
+@@ -424,6 +453,7 @@ class FVirtualShadowMapProjectionCS : public FVirtualShadowMapGlobalShader
+ 		OutEnvironment.SetDefine(TEXT("FLAG_PREFILTERED_DISTANT_CLIPMAP"), FlagPrefilteredDistantClipmap);
+ 		OutEnvironment.SetDefine(TEXT("FLAG_PCSS"),                        FlagPCSS);
+ 		OutEnvironment.SetDefine(TEXT("FLAG_SCALED_RESOLUTION"),           FlagScaledResolution);
++		OutEnvironment.SetDefine(TEXT("FLAG_FIRST_PERSON_STABLE_SHADOW"),  FlagFirstPersonStableShadow);
+ 
+ 		const bool bUseProjectionDataUB = ShouldUseProjectionDataUB(Parameters.Platform, PermutationVector.Get<FOnePassProjectionDim>());
+ 		OutEnvironment.SetDefine(FVSMProjectionDataUniformBuffer::ShaderPrecompilerFlag, bUseProjectionDataUB);
+@@ -553,6 +583,38 @@ class FVirtualShadowMapProjectionCS : public FVirtualShadowMapGlobalShader
+ };
+ IMPLEMENT_GLOBAL_SHADER(FVirtualShadowMapProjectionCS, "/Engine/Private/VirtualShadowMaps/VirtualShadowMapProjection.usf", "VirtualShadowMapProjection", SF_Compute);
+ 
++// Retake VSM-001: one thread group per view and directional light averages the world virtual shadow map over a disc
++// around the camera and blends the result with the previous frame's. First-person pixels read it in the projection pass.
++class FVirtualShadowMapFirstPersonStableShadowCS : public FVirtualShadowMapGlobalShader
++{
++	DECLARE_GLOBAL_SHADER(FVirtualShadowMapFirstPersonStableShadowCS);
++	SHADER_USE_PARAMETER_STRUCT(FVirtualShadowMapFirstPersonStableShadowCS, FVirtualShadowMapGlobalShader)
++
++	static constexpr uint32 ThreadGroupSize = 64;
++
++	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
++		SHADER_PARAMETER_STRUCT_INCLUDE(FVirtualShadowMapSamplingParameters, SamplingParameters)
++		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
++		SHADER_PARAMETER(FVector3f, DiscAxisX)
++		SHADER_PARAMETER(FVector3f, DiscAxisY)
++		SHADER_PARAMETER(int32, VirtualShadowMapId)
++		SHADER_PARAMETER(float, HistoryWeight)
++		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, OutStableShadow)
++	END_SHADER_PARAMETER_STRUCT()
++
++	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
++	{
++		return FVirtualShadowMapGlobalShader::ShouldCompilePermutation(Parameters) && HasFirstPersonGBufferBit(Parameters.Platform);
++	}
++
++	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
++	{
++		FVirtualShadowMapGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
++		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE"), ThreadGroupSize);
++	}
++};
++IMPLEMENT_GLOBAL_SHADER(FVirtualShadowMapFirstPersonStableShadowCS, "/Engine/Private/VirtualShadowMaps/VirtualShadowMapFirstPersonStableShadow.usf", "FirstPersonStableShadowCS", SF_Compute);
++
+ /**
+  * Dedicated uniform buffer for VSM projection data.
+  * On UBO-capable platforms we can use the constant cache (cbuffer) to get faster access to projection data.
+@@ -639,6 +701,84 @@ FVSMProjectionDataUBParameters FVSMProjectionDataUniformBuffer::GetParameters(FR
+ 	return Parameters;
+ }
+ 
++// Retake VSM-001: updates the clipmap's stable first-person shadow once per frame and returns it, or null when the feature is off.
++// The single-float4 buffer lives on the light's per-view cache entry so the temporal blend survives between frames.
++static FRDGBufferRef AddFirstPersonStableShadowPass(
++	FRDGBuilder& GraphBuilder,
++	const FViewInfo& View, int32 ViewIndex,
++	FVirtualShadowMapArray& VirtualShadowMapArray,
++	FVirtualShadowMapClipmap& Clipmap)
++{
++	if (CVarFirstPersonStableDirectionalShadow.GetValueOnRenderThread() == 0 || !HasFirstPersonGBufferBit(View.GetShaderPlatform()))
++	{
++		return nullptr;
++	}
++
++	const TSharedPtr<FVirtualShadowMapPerLightCacheEntry>& CacheEntry = Clipmap.GetCacheEntry();
++	if (!CacheEntry.IsValid())
++	{
++		return nullptr;
++	}
++
++	// Other projections of this light and view in the same frame (hair strands, single layer water, the second stereo eye)
++	// reuse this frame's value instead of advancing the blend again.
++	if (CacheEntry->FirstPersonStableShadow.IsValid() && CacheEntry->FirstPersonStableShadowFrameNumber == View.Family->FrameNumber)
++	{
++		return GraphBuilder.RegisterExternalBuffer(CacheEntry->FirstPersonStableShadow);
++	}
++
++	// Restart from the new location on a camera cut or a jump of more than a metre (respawn, spectator target change).
++	const double MaxContinuousMoveCm = 100.0;
++	const bool bCameraJumped = View.bCameraCut
++		|| FVector::DistSquared(View.ViewMatrices.GetViewOrigin(), View.PrevViewInfo.ViewMatrices.GetViewOrigin()) > FMath::Square(MaxContinuousMoveCm);
++	const double RealTimeSeconds = View.Family->Time.GetRealTimeSeconds();
++	const double ElapsedSeconds = RealTimeSeconds - CacheEntry->FirstPersonStableShadowRealTimeSeconds;
++	const float SmoothingTime = CVarFirstPersonStableDirectionalShadowSmoothingTime.GetValueOnRenderThread();
++
++	FRDGBufferRef StableShadow = nullptr;
++	float HistoryWeight = 0.0f;
++	if (CacheEntry->FirstPersonStableShadow.IsValid())
++	{
++		StableShadow = GraphBuilder.RegisterExternalBuffer(CacheEntry->FirstPersonStableShadow);
++		if (!bCameraJumped && SmoothingTime > 0.0f && ElapsedSeconds >= 0.0)
++		{
++			HistoryWeight = float(FMath::Exp(-ElapsedSeconds / double(SmoothingTime)));
++		}
++	}
++	else
++	{
++		StableShadow = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), 1), TEXT("Shadow.Virtual.FirstPersonStableShadow"));
++		CacheEntry->FirstPersonStableShadow = GraphBuilder.ConvertToExternalBuffer(StableShadow);
++	}
++
++	// Disc perpendicular to the light, fixed in light space so turning the camera does not change the result.
++	const float Radius = FMath::Max(CVarFirstPersonStableDirectionalShadowRadius.GetValueOnRenderThread(), 0.0f);
++	FVector3f DiscAxisX;
++	FVector3f DiscAxisY;
++	FVector3f(Clipmap.GetLightSceneInfo().Proxy->GetDirection()).FindBestAxisVectors(DiscAxisX, DiscAxisY);
++
++	FVirtualShadowMapFirstPersonStableShadowCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FVirtualShadowMapFirstPersonStableShadowCS::FParameters>();
++	PassParameters->SamplingParameters = VirtualShadowMapArray.GetSamplingParameters(GraphBuilder, ViewIndex);
++	PassParameters->View = View.ViewUniformBuffer;
++	PassParameters->DiscAxisX = DiscAxisX * Radius;
++	PassParameters->DiscAxisY = DiscAxisY * Radius;
++	PassParameters->VirtualShadowMapId = Clipmap.GetVirtualShadowMapId();
++	PassParameters->HistoryWeight = HistoryWeight;
++	PassParameters->OutStableShadow = GraphBuilder.CreateUAV(StableShadow);
++
++	TShaderMapRef<FVirtualShadowMapFirstPersonStableShadowCS> ComputeShader(View.ShaderMap);
++	FComputeShaderUtils::AddPass(
++		GraphBuilder,
++		RDG_EVENT_NAME("VirtualShadowMapFirstPersonStableShadow"),
++		ComputeShader,
++		PassParameters,
++		FIntVector(1, 1, 1));
++
++	CacheEntry->FirstPersonStableShadowFrameNumber = View.Family->FrameNumber;
++	CacheEntry->FirstPersonStableShadowRealTimeSeconds = RealTimeSeconds;
++	return StableShadow;
++}
++
+ // Dispatches the VSM projection compute shader. The output is written to one of two textures:
+ //  - IntermediateVSMMask: receives OutShadowFactor (per-light path) or OutShadowMaskBits (one-pass path).
+ //  - FinalShadowMask: receives the encoded shadow directly (DirectWrite path, directional lights only).
+@@ -661,7 +801,8 @@ static bool RenderVirtualShadowMapProjectionCommon(
+ 	float ResolutionScale = 1.0f,
+ 	bool bDirectWrite = false,
+ 	bool bModulateRGB = false,
+-	FRDGTextureRef FinalShadowMask = nullptr)
++	FRDGTextureRef FinalShadowMask = nullptr,
++	FRDGBufferRef FirstPersonStableShadow = nullptr) // Retake VSM-001
+ {
+ 	check(GRHISupportsWaveOperations);
+ 
+@@ -849,6 +990,17 @@ static bool RenderVirtualShadowMapProjectionCommon(
+ 	Flags |= bDirectWrite               ? FVirtualShadowMapProjectionCS::FlagDirectWrite : 0u;
+ 	Flags |= bPCSSProjection            ? FVirtualShadowMapProjectionCS::FlagPCSS : 0u;
+ 	Flags |= bScaledResolution          ? FVirtualShadowMapProjectionCS::FlagScaledResolution : 0u;
++
++	// Retake VSM-001: directional permutations always read this buffer behind the flag, so bind a lit default when it is off.
++	if (FirstPersonStableShadow != nullptr && bDirectionalLight && !bOnePassProjection)
++	{
++		Flags |= FVirtualShadowMapProjectionCS::FlagFirstPersonStableShadow;
++		PassParameters->FirstPersonStableShadow = GraphBuilder.CreateSRV(FirstPersonStableShadow);
++	}
++	else
++	{
++		PassParameters->FirstPersonStableShadow = GraphBuilder.CreateSRV(GSystemTextures.GetDefaultStructuredBuffer(GraphBuilder, sizeof(FVector4f), FVector4f(1.0f, 0.0f, 0.0f, 0.0f)));
++	}
+ 	PassParameters->Flags = Flags;
+ 	
+ 	PassParameters->PCSS = bPCSSProjection ? GetVirtualShadowMapPCSSParameters() : FVirtualShadowMapPCSSParameters();
+@@ -1063,6 +1215,11 @@ void RenderVirtualShadowMapProjection(
+ 		NumVirtualShadowMaps += FirstPersonClipmap->GetLevelCount();
+ 	}
+ 
++	// Retake VSM-001: hair strands input never takes the stable first-person value (see ProjectLight).
++	FRDGBufferRef FirstPersonStableShadow = InputType == EVirtualShadowMapProjectionInputType::GBuffer
++		? AddFirstPersonStableShadowPass(GraphBuilder, View, ViewIndex, VirtualShadowMapArray, *Clipmap)
++		: nullptr;
++
+ 	const bool bWroteDirectlyToFinalMask = RenderVirtualShadowMapProjectionCommon(
+ 		GraphBuilder,
+ 		SceneTextures,
+@@ -1079,7 +1236,8 @@ void RenderVirtualShadowMapProjection(
+ 		NumVirtualShadowMaps,
+ 		ResolutionScale,
+ 		bDirectWrite, bModulateRGB,
+-		OutputShadowMaskTexture);
++		OutputShadowMaskTexture,
++		FirstPersonStableShadow);
+ 
+ 	if (!bWroteDirectlyToFinalMask)
+ 	{

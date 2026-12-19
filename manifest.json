@@ -1,0 +1,124 @@
+{
+  "engineRepository": "https://github.com/UnrealEngine/UnrealEngine.git",
+  "engineBase": "d24b059802cba6bf25ff7e5d40d4a882c90f2849",
+  "engineBaseTree": "e4bb8ac63f378189534286ae99f8b3cca64b2269",
+  "patchedSourceTree": "4a4435b1db498f2aeaa5368982f0af06296252ab",
+  "sourceFileCount": 46,
+  "eosSdk": "1.20.0.3-60063259",
+  "patches": [
+    {
+      "id": "NP-001",
+      "purpose": "Refresh relocated fixed/independent interpolation views; storage lifetime regression coverage.",
+      "sha256": "ab5219abc23312c0ad20634819d60da79500f40b6ce331ffb97bae5d344909eb",
+      "dependencies": [],
+      "file": "patches/NP-001.patch"
+    },
+    {
+      "id": "NP-006",
+      "purpose": "Gate redundant input RPCs on simulation progress, retaining the bounded idle retry.",
+      "sha256": "84f46911953c6db72a04197ae0459ccb489a536b38fc1291793eeed0aecd4cd3",
+      "dependencies": [],
+      "file": "patches/NP-006.patch"
+    },
+    {
+      "id": "NP-014",
+      "purpose": "World-owned bounded input control, sanitized receive-gap recovery, explicit SP input presence and symmetric personal replay capture; no telemetry or runtime type-index registry.",
+      "sha256": "2fb0d42f5ac64a331f06585228dca8acfa3a22f68e77e7df7c25d2c36621c693",
+      "dependencies": [
+        "NP-006"
+      ],
+      "file": "patches/NP-014.patch"
+    },
+    {
+      "id": "NP-015",
+      "purpose": "Bounded interpolation, remote-stream head, retained receipt history and truthful per-instance presentation evidence consumed by the current deterministic hit rig; no seek path, counters or custom logs.",
+      "sha256": "d5b52f94beadd5182338ac54dd37e65aa0c3f060ae88515c3deafcc482ee3173",
+      "dependencies": [
+        "NP-001",
+        "NP-014"
+      ],
+      "file": "patches/NP-015.patch"
+    },
+    {
+      "id": "NP-011",
+      "purpose": "World-owned fractional fixed-tick override; no process-global CVar fallback or static ownership map.",
+      "sha256": "3db40ca1ea328baaaa2cffd6871ecc8b0cd0e4bf53628d32443198fdf7b2ed0b",
+      "dependencies": [
+        "NP-015"
+      ],
+      "file": "patches/NP-011.patch"
+    },
+    {
+      "id": "MOVER-002",
+      "purpose": "Interpolate captured base state independently of object lifetime, normalize expired-base results to world space, and reset unbased receive captures.",
+      "sha256": "cec3600ec471ce08e044358d8de408054b7ac57b23d7388ff762c276689cec00",
+      "dependencies": [],
+      "file": "patches/MOVER-002.patch"
+    },
+    {
+      "id": "GC-001",
+      "purpose": "Bounded Geometry Collection capacity plus the required 32-bit clone allocation fix; extend the existing clone fixture with one large-state case.",
+      "sha256": "0b99f69a1263ada2f68e1fe8ccf234b32f130520e2d1ce2f60bdab30145d0c07",
+      "dependencies": [],
+      "file": "patches/GC-001.patch"
+    },
+    {
+      "id": "IRIS-002",
+      "purpose": "Classify server RPCs for explicitly pending-destroy local objects before resolution/dispatch; preserve errors for unknown or active handles. No wire or execution policy changes.",
+      "sha256": "ff0da9f983b6af1ef79aeb213d01af3c6d62cc77dc81857ce103a8dc90ce57a8",
+      "dependencies": [],
+      "file": "patches/IRIS-002.patch"
+    },
+    {
+      "id": "IRIS-003",
+      "purpose": "Expose the existing float Iris polling reference rate API so dedicated authority can align polling with its 62.5 or 125 Hz frame cap; no implementation, ABI or wire change.",
+      "sha256": "1f7ef670005c5a141d6fdafd1a9b5bfa1085edb1338587d67c8af00fad47f635",
+      "dependencies": [],
+      "file": "patches/IRIS-003.patch"
+    },
+    {
+      "id": "NP-016",
+      "purpose": "Keep the client's measured fixed-tick Offset when the server reports no consumed input (every new autonomous pawn), track whether it was ever measured, and skip reconciling received states that cannot be placed on local history. No wire, protocol or replay change.",
+      "sha256": "7ee5ad1541482fb04a44a1b42b7bc80b864b9aabc7ca2ac0db4d52b6c4255d89",
+      "dependencies": [
+        "NP-014"
+      ],
+      "file": "patches/NP-016.patch"
+    },
+    {
+      "id": "NIAGARA-001",
+      "purpose": "FNiagaraSceneProxy sets bStaticElementsAlwaysUseProxyPrimitiveUniformBuffer: Niagara draws no static elements, so a render transform update (a system on an animated socket, or the bounds-growth UpdateComponentToWorld in UNiagaraComponent::PostSystemTick_GameThread) no longer queues an empty static mesh rebuild and FStaticMeshSceneExtension_CacheMeshDrawCommand item. No visual, API, ABI, wire or replay change.",
+      "sha256": "a277445d5748fe69f905c6e81f4335d3dd87f680a29c315758f245e1cee84b20",
+      "dependencies": [],
+      "file": "patches/NIAGARA-001.patch"
+    },
+    {
+      "id": "VSM-001",
+      "purpose": "Stable sun shadow on the first-person view model: once per view and directional light, one 64-thread compute group depth-tests the world clipmap at 256 fixed points on a disc (r.FirstPerson.Shadow.StableDirectional.Radius, 30 cm) perpendicular to the light around the camera and blends the mean over r.FirstPerson.Shadow.StableDirectional.SmoothingTime (0.15 s); the projection pass gives that value to every first-person pixel instead of its own SMRT trace. r.FirstPerson.Shadow.StableDirectional (default 1, 0 = engine behaviour). Non-first-person pixels, local lights, the first-person clipmap cast into the world and first-person self shadows are unchanged. No new projection permutation, gameplay, wire or replay change.",
+      "sha256": "89f59e7f275638965213f5f99540314303c4c6dbe40819226acad24bdc609c56",
+      "dependencies": [],
+      "file": "patches/VSM-001.patch"
+    },
+    {
+      "id": "EOS-001",
+      "purpose": "Update engine call sites for pinned EOS SDK 1.20.0.3. Use EOS_LCT_Password_DEPRECATED and Auth Login API v4. Read the linked account from LocalUserId for both platform mapping and the async result. The separately installed vendor SDK is required. The Epic Account module also uses LocalUserId for the link result.",
+      "sha256": "c0215e43bcad19fd84857614f2cf63f489b20c509f05f101c8907bae7a463d30",
+      "dependencies": [],
+      "file": "patches/EOS-001.patch"
+    },
+    {
+      "id": "SEQ-001",
+      "purpose": "Reconnect imported vector and transform channels individually when a Control Rig section rebuilds.",
+      "sha256": "00118ac2731bb6ddfcefc376d5237da24cad05080cd91e0be4bb0a350ee4331a",
+      "dependencies": [],
+      "file": "patches/SEQ-001.patch"
+    },
+    {
+      "id": "SEQ-002",
+      "purpose": "Restore the graph input before repeated procedural additive FK viewport solves.",
+      "sha256": "a0d3ef0630e6e96db5c4dd2adb90ed52c6335305877d97c0d29f7da613066583",
+      "dependencies": [],
+      "file": "patches/SEQ-002.patch"
+    }
+  ]
+}

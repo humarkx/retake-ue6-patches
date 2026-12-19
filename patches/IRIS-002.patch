@@ -1,0 +1,118 @@
+diff --git a/Engine/Source/Runtime/Net/Iris/Private/Iris/ReplicationSystem/NetBlob/NetRPC.cpp b/Engine/Source/Runtime/Net/Iris/Private/Iris/ReplicationSystem/NetBlob/NetRPC.cpp
+index ce32c1cb531d0f350d20152c3f5e43e44fede1c9..3e44dc0cbeb35f8148198d9f3cfffd55ffb04395 100644
+--- a/Engine/Source/Runtime/Net/Iris/Private/Iris/ReplicationSystem/NetBlob/NetRPC.cpp
++++ b/Engine/Source/Runtime/Net/Iris/Private/Iris/ReplicationSystem/NetBlob/NetRPC.cpp
+@@ -157,7 +157,7 @@ void FNetRPC::DeserializeWithObject(FNetSerializationContext& Context, FNetRefHa
+ 	
+ 	if (!bResolveSucceeded)
+ 	{
+-		UE_LOGF(LogIrisRpc, Error, "DeserializeWithObject::Skipping RPC due missing object or function.");
++		UE_CLOGF(!bDiscardedForEndedReplication, LogIrisRpc, Error, "DeserializeWithObject::Skipping RPC due missing object or function.");
+ 
+ 		if (PostNetRPCPos < Context.GetBitStreamReader()->GetPosBits())
+ 		{
+@@ -260,7 +260,7 @@ void FNetRPC::Deserialize(FNetSerializationContext& Context)
+ 
+ 	if (!bResolveSucceeded)
+ 	{
+-		UE_LOGF(LogIrisRpc, Error, "DeserializeWithObject::Skipping RPC due missing object or function.");
++		UE_CLOGF(!bDiscardedForEndedReplication, LogIrisRpc, Error, "DeserializeWithObject::Skipping RPC due missing object or function.");
+ 
+ 		if (PostNetRPCPos < Context.GetBitStreamReader()->GetPosBits())
+ 		{
+@@ -383,8 +383,62 @@ void FNetRPC::InternalDeserializeBlob(FNetSerializationContext& Context)
+ 	DeserializeBlob(Context);
+ }
+ 
++bool FNetRPC::DiscardIfTargetEndedReplication(FNetSerializationContext& Context)
++{
++	if (bDiscardedForEndedReplication)
++	{
++		return true;
++	}
++
++	const UReplicationSystem* ReplicationSystem = Context.GetInternalContext()->ReplicationSystem;
++	if (!ReplicationSystem->IsServer())
++	{
++		return false;
++	}
++
++	const FNetRefHandleManager& HandleManager = ReplicationSystem->GetReplicationSystemInternal()->GetNetRefHandleManager();
++	for (const FNetRefHandle Handle : { NetObjectReference.GetRefHandle(), TargetObjectReference.GetRefHandle() })
++	{
++		if (!Handle.IsValid())
++		{
++			continue;
++		}
++
++		// DestroyNetObjectByIndex removes the live handle lookup before remote clients have
++		// acknowledged destruction. Its pending entries retain the protocol until then.
++		// A live incarnation always wins: an unrelated unresolved reference is still an error.
++		if (HandleManager.GetInternalIndex(Handle) != InvalidInternalNetRefIndex)
++		{
++			continue;
++		}
++		for (const FInternalNetRefIndex Index : HandleManager.GetInternalIndicesReplicatingNetRefHandle(Handle))
++		{
++			const FNetRefHandleManager::FReplicatedObjectData& Data = HandleManager.GetReplicatedObjectDataNoCheck(Index);
++			if (!Data.bIsLocal || !Data.bNetObjectIsPendingDestroy || Data.InstanceProtocol != nullptr)
++			{
++				continue;
++			}
++
++			// Do not resolve/deserialise input against a destroyed pawn or invoke it later if
++			// a queued attachment survives the remaining handle bookkeeping. This is an
++			// expected in-flight RPC, not proof of a missing live object or corrupt function.
++			bDiscardedForEndedReplication = true;
++			UE_LOGF(LogIrisRpc, Verbose, "Discarded late RPC (%u:%u) for locally destroyed object %ls (Connection %u, ReplicationSystem %u, Protocol %ls).",
++				FunctionLocator.DescriptorIndex, FunctionLocator.FunctionIndex, *Handle.ToString(),
++				Context.GetLocalConnectionId(), ReplicationSystem->GetId(), Data.Protocol->DebugName->Name);
++			return true;
++		}
++	}
++	return false;
++}
++
+ bool FNetRPC::ResolveFunctionAndObject(FNetSerializationContext& Context)
+ {
++	if (DiscardIfTargetEndedReplication(Context))
++	{
++		return false;
++	}
++
+ 	// At this point we need a valid handle and FunctionLocator
+ 	if (!NetObjectReference.GetRefHandle().IsValid())
+ 	{
+@@ -562,6 +616,12 @@ void FNetRPC::CallFunction(FNetRPCCallContext& CallContext)
+ 
+ 	FNetSerializationContext& Context = CallContext.GetNetSerializationContext();
+ 
++	// A previously deserialized RPC can also outlive its target before dispatch.
++	if (DiscardIfTargetEndedReplication(Context))
++	{
++		return;
++	}
++
+ 	const UReplicationSystem* ReplicationSystem = Context.GetInternalContext()->ReplicationSystem;
+ 
+ 	// Check whether we are ok with calling the function
+diff --git a/Engine/Source/Runtime/Net/Iris/Private/Iris/ReplicationSystem/NetBlob/NetRPC.h b/Engine/Source/Runtime/Net/Iris/Private/Iris/ReplicationSystem/NetBlob/NetRPC.h
+index 63115d864a447c923b87daf98442b185360a6229..e7b7a6377a3698655b80725b09316a33fa07434f 100644
+--- a/Engine/Source/Runtime/Net/Iris/Private/Iris/ReplicationSystem/NetBlob/NetRPC.h
++++ b/Engine/Source/Runtime/Net/Iris/Private/Iris/ReplicationSystem/NetBlob/NetRPC.h
+@@ -60,6 +60,7 @@ private:
+ 	void InternalDeserializeBlob(FNetSerializationContext& Context);
+ 
+ 	bool ResolveFunctionAndObject(FNetSerializationContext& Context);
++	bool DiscardIfTargetEndedReplication(FNetSerializationContext& Context);
+ 
+ 	bool IsServerAllowedToExecuteRPC(FNetSerializationContext& Context, const UObject& TargetObject) const;
+ 
+@@ -75,6 +76,7 @@ private:
+ 	FFunctionLocator FunctionLocator;
+ 	const UFunction* Function;
+ 	TWeakObjectPtr<UObject> ObjectPtr;
++	bool bDiscardedForEndedReplication = false;
+ 	TUniquePtr<FNetRPCExportsArray> ReferencesToExport;
+ };
+ 

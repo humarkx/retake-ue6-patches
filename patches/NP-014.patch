@@ -1,0 +1,1271 @@
+diff --git a/Engine/Plugins/Experimental/Mover/Source/Mover/Private/Backends/MoverNetworkPredictionLiaison.cpp b/Engine/Plugins/Experimental/Mover/Source/Mover/Private/Backends/MoverNetworkPredictionLiaison.cpp
+index 2730c5e81d1f93a3eb3e0397604bfa9e34431b48..c6f4fda914fe47949ef94f19c93bbc5ac8568512 100644
+--- a/Engine/Plugins/Experimental/Mover/Source/Mover/Private/Backends/MoverNetworkPredictionLiaison.cpp
++++ b/Engine/Plugins/Experimental/Mover/Source/Mover/Private/Backends/MoverNetworkPredictionLiaison.cpp
+@@ -10,6 +10,7 @@
+ #include "InputContainerStruct.h"
+ #include "KinematicActorSimulation.h"
+ #include "MoverComponent.h"
++#include "MoverDataModelTypes.h"
+ 
+ #if WITH_EDITOR
+ #include "Misc/DataValidation.h"
+@@ -60,6 +61,18 @@ void UMoverNetworkPredictionLiaisonComponent::ProduceInput(const int32 DeltaTime
+ 	MoverComp->ProduceInput(DeltaTimeMS, Cmd);
+ }
+ 
++void UMoverNetworkPredictionLiaisonComponent::SynthesizeInput(FMoverInputCmdContext* Cmd)
++{
++	check(MoverComp);
++	if (!Cmd) return;
++	// Held intent (move axes, look, held stance) carries over; edge-triggered actions must not be replayed.
++	if (FCharacterDefaultInputs* Inputs = Cmd->InputCollection.FindMutableDataByType<FCharacterDefaultInputs>())
++	{
++		Inputs->bIsJumpJustPressed = false;
++	}
++	MoverComp->OnSynthesizeInput.Broadcast(*Cmd);
++}
++
+ bool UMoverNetworkPredictionLiaisonComponent::ShouldReconcile(const FMoverSyncState* PredictedState, const FMoverSyncState* AuthorityState) const
+ {
+ 	check(Simulation);
+diff --git a/Engine/Plugins/Experimental/Mover/Source/Mover/Public/Backends/MoverNetworkPredictionLiaison.h b/Engine/Plugins/Experimental/Mover/Source/Mover/Public/Backends/MoverNetworkPredictionLiaison.h
+index 9e758faa273af7a08b207532977488f44c5e81f9..243019f08465b42ee39ec36395a0902dc1cf5702 100644
+--- a/Engine/Plugins/Experimental/Mover/Source/Mover/Public/Backends/MoverNetworkPredictionLiaison.h
++++ b/Engine/Plugins/Experimental/Mover/Source/Mover/Public/Backends/MoverNetworkPredictionLiaison.h
+@@ -51,6 +51,9 @@ public:
+ 	// Take output for smoothing. Called by Network Prediction system.
+ 	UE_API void FinalizeSmoothingFrame(const FMoverSyncState* SyncState, const FMoverAuxStateContext* AuxState);
+ 
++	// NP-007: a missing input frame was synthesized from the previous command (server, bFixedTickPauseOnFault=false). Clear edge actions.
++	UE_API void SynthesizeInput(FMoverInputCmdContext* Cmd);
++
+ 	// Seed initial values based on component's state. Called by Network Prediction system.
+ 	UE_API void InitializeSimulationState(FMoverSyncState* OutSync, FMoverAuxStateContext* OutAux);
+ 
+diff --git a/Engine/Plugins/Experimental/Mover/Source/Mover/Public/MoverComponent.h b/Engine/Plugins/Experimental/Mover/Source/Mover/Public/MoverComponent.h
+index 244856cee5b2de49e9e35a93596032cb10053e97..46254c94fb045f89fe10b7aede7cc16955904873 100644
+--- a/Engine/Plugins/Experimental/Mover/Source/Mover/Public/MoverComponent.h
++++ b/Engine/Plugins/Experimental/Mover/Source/Mover/Public/MoverComponent.h
+@@ -84,6 +84,9 @@ DECLARE_MULTICAST_DELEGATE_OneParam(FMover_OnPostSimEventReceived, const FMoverS
+ // Passes the frame's time step and its AdditionalOutputData. On backends that interpolate their output, such as
+ // ChaosMover, that data is interpolated.
+ DECLARE_MULTICAST_DELEGATE_TwoParams(FMover_OnAdditionalSimulationOutput, const FMoverTimeStep&, const FMoverDataCollection&);
++// NP-007: broadcast on the server when Network Prediction synthesized a missing input frame from the previous command.
++// Listeners clear edge-triggered actions they own in the command so they are not replayed.
++DECLARE_MULTICAST_DELEGATE_OneParam(FMover_OnSynthesizeInput, FMoverInputCmdContext&);
+ 
+ // Fired after based movement is applied to this MoverComponent. TransformDelta is this component's cumulative transform change in world space during the most recent movement simulation tick.  (See @bSupportsKinematicBasedMovement)
+ DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FMover_OnBasedMovementApplied, const FTransform&, TransformDelta, const FMoverTimeStep&, TimeStep);
+@@ -167,6 +170,8 @@ public:
+ 	// types.
+ 	// To read the output on demand instead, use GetAdditionalSimulationOutput.
+ 	FMover_OnAdditionalSimulationOutput OnAdditionalSimulationOutput;
++	// NP-007: see FMover_OnSynthesizeInput.
++	FMover_OnSynthesizeInput OnSynthesizeInput;
+ 
+ 	// Callbacks
+ 	UFUNCTION()
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp
+index 3e3ed2bb31743f0aa6cbfa14eeeb6f7d2f7bb78d..dd765ceeac3ab96298ec2830ce172eb4c9ed74ae 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp
+@@ -2,6 +2,8 @@
+ // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+ 
+ #include "NetworkPredictionWorldManager.h"
++#include "NetworkPredictionInputControl.h"
++#include "NetworkPredictionLog.h"
+ #include "Engine/Engine.h"
+ #include "PBDRigidsSolver.h"
+ #include "ChaosSolversModule.h"
+@@ -209,6 +211,21 @@ void UNetworkPredictionWorldManager::Deinitialize()
+ void UNetworkPredictionWorldManager::SyncNetworkPredictionSettings(const UNetworkPredictionSettingsObject* SettingsObj)
+ {
+ 	this->Settings = SettingsObj->Settings;
++	// Services and serializers consume the parameters of this world, not a mutable process-wide singleton.
++	UE::Net::FixedTickInputControl::FParams& P = FixedTickState.InputControl;
++	P.TargetBufferedFrames = Settings.FixedTickTargetBufferedInputFrames;
++	P.bFaultLimitEscalation = Settings.bFixedTickFaultLimitEscalation;
++	P.bPauseOnFault = Settings.bFixedTickPauseOnFault;
++	P.MaxSynthesizedFramesAheadOfReceive = FMath::Clamp(Settings.FixedTickMaxSynthesizedFramesAheadOfReceive, 0, 1);
++	P.DilationMaxPercent = Settings.FixedTickDilationMaxPercent;
++	P.DilationGainPercentPerFrame = Settings.FixedTickDilationGainPercentPerFrame;
++	P.DilationDeadbandFrames = Settings.FixedTickDilationDeadbandFrames;
++	P.ObservationFilterAlpha = Settings.FixedTickObservationFilterAlpha;
++	P.BaselineSkipThresholdFrames = Settings.FixedTickBaselineSkipThresholdFrames;
++	P.BaselineSkipHoldFrames = Settings.FixedTickBaselineSkipHoldFrames;
++	P.bExplicitInitialFill = Settings.bFixedTickExplicitInitialFill;
++	// Forward-predicting proxies need input. The send policy is also encoded in each SP/replay payload.
++	FixedTickState.bSendInputToSimulatedProxies = Settings.bSendInputCmdToInterpolatedProxies || Settings.SimulatedProxyNetworkLOD != ENetworkLOD::Interpolated;
+ }
+ 
+ // -----------------------------------------------------------------------------------------------
+@@ -544,12 +561,12 @@ void UNetworkPredictionWorldManager::ProduceFixedTickInput()
+ 	UE_NP_TRACE_PUSH_INPUT_FRAME(ServerInputFrame);
+ 	for (TUniquePtr<IInputService>& Ptr : Services.FixedInputRemote.Array)
+ 	{
+-		Ptr->ProduceInput(FixedTickState.FixedStepMS);
++		Ptr->ProduceInput(FixedTickState.FixedStepMS, FixedTickState.InputControl);
+ 	}
+ 
+ 	for (TUniquePtr<IInputService>& Ptr : Services.FixedInputLocal.Array)
+ 	{
+-		Ptr->ProduceInput(FixedTickState.FixedStepMS);
++		Ptr->ProduceInput(FixedTickState.FixedStepMS, FixedTickState.InputControl);
+ 	}
+ }
+ 
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionInputControlTests.cpp b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionInputControlTests.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..76f1577ab9337af300e23a1d6f448b21e3ea6166
+--- /dev/null
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionInputControlTests.cpp
+@@ -0,0 +1,146 @@
++// Copyright Epic Games, Inc. All Rights Reserved.
++
++#if WITH_DEV_AUTOMATION_TESTS
++#include "Misc/AutomationTest.h"
++#include "NetworkPredictionInputControl.h"
++
++using namespace UE::Net::FixedTickInputControl;
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionInputControlOffsetTest, "NetworkPrediction.FixedTickInputControl.BufferOffset", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++bool FNetworkPredictionInputControlOffsetTest::RunTest(const FString& Parameters)
++{
++	TestEqual(TEXT("Stock: two frames buffered is the target"), BufferOffset(100, 102, 2), 0);
++	TestEqual(TEXT("Starved is positive"), BufferOffset(100, 100, 2), 2);
++	TestEqual(TEXT("Over-buffered is negative"), BufferOffset(100, 110, 2), -8);
++	TestEqual(TEXT("Target 4 shifts the zero"), BufferOffset(100, 104, 4), 0);
++	TestEqual(TEXT("Target below one is clamped to one"), BufferOffset(100, 101, 0), 0);
++	TestTrue(TEXT("Unfiltered observation passes through"), FMath::IsNearlyEqual(FilterObservation(5.f, true, -3.f, 1.f), -3.f));
++	TestTrue(TEXT("First observation seeds the filter"), FMath::IsNearlyEqual(FilterObservation(0.f, false, -3.f, 0.2f), -3.f));
++	TestTrue(TEXT("Filtered observation moves by alpha"), FMath::IsNearlyEqual(FilterObservation(0.f, true, -10.f, 0.2f), -2.f));
++	return true;
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionInputControlDilationTest, "NetworkPrediction.FixedTickInputControl.BoundedDilation", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++bool FNetworkPredictionInputControlDilationTest::RunTest(const FString& Parameters)
++{
++	FParams P; P.DilationMaxPercent = 3.f; P.DilationGainPercentPerFrame = 1.f; P.DilationDeadbandFrames = 1;
++	TestTrue(TEXT("Inside the deadband is exactly one"), BoundedDilation(0.9f, P) == 1.f && BoundedDilation(-1.f, P) == 1.f);
++	TestTrue(TEXT("Over-buffered slows the client"), BoundedDilation(-3.f, P) > 1.f);
++	TestTrue(TEXT("Starved speeds the client up"), BoundedDilation(3.f, P) < 1.f);
++	TestTrue(TEXT("Gain is one percent per excess frame beyond the deadband"), FMath::IsNearlyEqual(BoundedDilation(-3.f, P), 1.02f, 1e-4f));
++	TestTrue(TEXT("Cap holds for large offsets"), FMath::IsNearlyEqual(BoundedDilation(-40.f, P), 1.03f, 1e-4f));
++	TestTrue(TEXT("Cap holds symmetrically"), FMath::IsNearlyEqual(BoundedDilation(40.f, P), 0.97f, 1e-4f));
++	FParams Zero; Zero.DilationMaxPercent = 0.f;
++	TestTrue(TEXT("A zero cap never dilates"), BoundedDilation(-40.f, Zero) == 1.f);
++	return true;
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionInputControlSynthesisTest, "NetworkPrediction.FixedTickInputControl.SynthesisBound", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++bool FNetworkPredictionInputControlSynthesisTest::RunTest(const FString& Parameters)
++{
++	FParams P; P.bPauseOnFault = false; P.MaxSynthesizedFramesAheadOfReceive = 1;
++	TestTrue(TEXT("Empty buffer may synthesize the next frame"), CanSynthesize(100, 100, P));
++	TestFalse(TEXT("One synthesized frame ahead of receive is the limit"), CanSynthesize(101, 100, P));
++	TestFalse(TEXT("Never before the first consumed frame"), CanSynthesize(INDEX_NONE, 100, P));
++	TestFalse(TEXT("Never before the first received frame"), CanSynthesize(100, INDEX_NONE, P));
++	FParams Stock; TestFalse(TEXT("Stock pause mode never synthesizes"), CanSynthesize(100, 100, Stock));
++	P.MaxSynthesizedFramesAheadOfReceive = 0; TestFalse(TEXT("Zero disables synthesis even with pause off"), CanSynthesize(100, 100, P));
++	P.MaxSynthesizedFramesAheadOfReceive = 8; TestFalse(TEXT("Values above one are clamped to one at runtime"), CanSynthesize(101, 100, P));
++	TestFalse(TEXT("A non-empty buffer is never synthesized"), CanSynthesize(100, 105, P));
++	TestFalse(TEXT("Negative indices are rejected"), CanSynthesize(-5, 100, P) || CanSynthesize(100, -5, P));
++	TestFalse(TEXT("Index exhaustion is rejected"), CanSynthesize(MAX_int32 - 1, MAX_int32 - 1, P));
++	// Stalled client: repeated server ticks with C=R=100 reach 101 once and then stop; the ack C' never exceeds P_send = R + 1.
++	int32 C = 100; const int32 Rcv = 100; int32 Synth = 0;
++	for (int32 Tick = 0; Tick < 125; ++Tick) { if (CanSynthesize(C, Rcv, P)) { ++C; ++Synth; } }
++	TestEqual(TEXT("Stalled client: exactly one synthesized frame over 125 ticks"), Synth, 1);
++	TestTrue(TEXT("Consumed frame never exceeds the client's provable pending frame"), C <= Rcv + 1);
++	return true;
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionInputControlBaselineTest, "NetworkPrediction.FixedTickInputControl.BaselineSkip", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++bool FNetworkPredictionInputControlBaselineTest::RunTest(const FString& Parameters)
++{
++	FParams P; P.TargetBufferedFrames = 3; P.BaselineSkipThresholdFrames = 6; P.BaselineSkipHoldFrames = 3;
++	int32 Hold = 0;
++	TestFalse(TEXT("At the threshold does not count"), ShouldBaselineSkip(9, Hold, P));
++	TestFalse(TEXT("First excess tick holds"), ShouldBaselineSkip(10, Hold, P));
++	TestFalse(TEXT("Second excess tick holds"), ShouldBaselineSkip(10, Hold, P));
++	TestTrue(TEXT("Third consecutive excess tick skips"), ShouldBaselineSkip(10, Hold, P));
++	Hold = 0;
++	ShouldBaselineSkip(10, Hold, P); ShouldBaselineSkip(10, Hold, P);
++	TestFalse(TEXT("A single normal tick resets the hold"), ShouldBaselineSkip(3, Hold, P));
++	TestEqual(TEXT("Hold count is reset"), Hold, 0);
++	FParams Off; Off.BaselineSkipThresholdFrames = 0; Hold = 5;
++	TestFalse(TEXT("Threshold zero disables the transition"), ShouldBaselineSkip(40, Hold, Off));
++	TestEqual(TEXT("Disabled clears the hold"), Hold, 0);
++	return true;
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionInputControlInitialFillTest, "NetworkPrediction.FixedTickInputControl.InitialFill", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++bool FNetworkPredictionInputControlInitialFillTest::RunTest(const FString& Parameters)
++{
++	TestEqual(TEXT("Nothing received yet"), InitialFillConsumedFrame(INDEX_NONE, INDEX_NONE, 3), (int32)INDEX_NONE);
++	TestEqual(TEXT("Respawn mid-session: target frames behind the last received one"), InitialFillConsumedFrame(2789, 2794, 3), 2791);
++	TestEqual(TEXT("First packet shorter than target: never before the first received frame"), InitialFillConsumedFrame(2794, 2794, 3), 2793);
++	TestEqual(TEXT("Join at frame zero"), InitialFillConsumedFrame(0, 5, 3), 2);
++	TestEqual(TEXT("Single frame at zero: nothing to consume yet, retry next tick"), InitialFillConsumedFrame(0, 0, 3), (int32)INDEX_NONE);
++	TestEqual(TEXT("Target below one is treated as one"), InitialFillConsumedFrame(10, 20, 0), 19);
++	TestEqual(TEXT("Inconsistent bounds are rejected"), InitialFillConsumedFrame(30, 20, 3), (int32)INDEX_NONE);
++	// Measured 2026-09-17: last_recv=2794 at the first tick of a respawned pawn. Stock overflow would consume from 2763 (31 behind).
++	TestTrue(TEXT("Initial fill consumes fewer frames behind than the ring-buffer overflow"), 2794 - InitialFillConsumedFrame(2789, 2794, 3) < 31);
++	return true;
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionInputControlReceiveFrameTest, "NetworkPrediction.FixedTickInputControl.ReceiveFrameValidation", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++bool FNetworkPredictionInputControlReceiveFrameTest::RunTest(const FString& Parameters)
++{
++	// NP-012: the owner payload's PendingFrame is validated before any arithmetic or state change.
++	TestTrue(TEXT("First frame of a session is valid"), IsValidReceiveEndFrame(0, 6, 32));
++	TestTrue(TEXT("Ordinary mid-session frame is valid"), IsValidReceiveEndFrame(2794, 6, 32));
++	TestTrue(TEXT("No small absolute ceiling: a very late but representable frame is valid"), IsValidReceiveEndFrame(MAX_int32 - 32, 6, 32));
++	TestFalse(TEXT("Negative client frames are rejected"), IsValidReceiveEndFrame(-1, 6, 32));
++	TestFalse(TEXT("Most negative frame is rejected"), IsValidReceiveEndFrame(MIN_int32, 6, 32));
++	TestFalse(TEXT("Frames without +1 headroom are rejected"), IsValidReceiveEndFrame(MAX_int32 - 31, 6, 32) || IsValidReceiveEndFrame(MAX_int32, 6, 32));
++	TestFalse(TEXT("Invalid send count or capacity is rejected"), IsValidReceiveEndFrame(100, -1, 32) || IsValidReceiveEndFrame(100, 6, 0));
++	return true;
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionInputControlReceiveGapTest, "NetworkPrediction.FixedTickInputControl.ReceiveGapBound", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++bool FNetworkPredictionInputControlReceiveGapTest::RunTest(const FString& Parameters)
++{
++	const int32 Ring = 32;
++	TestEqual(TEXT("Contiguous input has no gap"), ReceiveGapFirstFrame(100, 98, 101, Ring), (int32)INDEX_NONE);
++	TestEqual(TEXT("Overlapping redundant history has no gap"), ReceiveGapFirstFrame(100, 98, 99, Ring), (int32)INDEX_NONE);
++	TestEqual(TEXT("A bounded missing range starts after the last received command"), ReceiveGapFirstFrame(100, 98, 105, Ring), 101);
++	TestEqual(TEXT("Nothing received yet: fresh registration mid-session has no gap"), ReceiveGapFirstFrame(INDEX_NONE, INDEX_NONE, 5000, Ring), (int32)INDEX_NONE);
++	TestEqual(TEXT("Starved: the gap starts after the last consumed/synthesized command"), ReceiveGapFirstFrame(100, 103, 110, Ring), 104);
++	TestEqual(TEXT("Starved: nothing to fill when the new command follows the consumed one"), ReceiveGapFirstFrame(100, 103, 104, Ring), (int32)INDEX_NONE);
++	TestEqual(TEXT("Later frames of the same packet never refill just-received commands"), ReceiveGapFirstFrame(110, 103, 111, Ring), (int32)INDEX_NONE);
++	// A gap beyond the ring is bounded to Capacity - 1 frames of work, whatever frame number the payload claims.
++	TestEqual(TEXT("A gap beyond the ring reconstructs only the retained window"), 1000000 - ReceiveGapFirstFrame(100, 98, 1000000, Ring), Ring - 1);
++	TestEqual(TEXT("A hostile far-future frame is bounded the same way"), (MAX_int32 - 33) - ReceiveGapFirstFrame(100, 98, MAX_int32 - 33, Ring), Ring - 1);
++	// Consumer overflow (NetworkPredictionService_Input.inl) resumes at LastReceived - Capacity + 2, inside the reconstructed window.
++	const int32 Frame = 1000000;
++	TestTrue(TEXT("Every frame the consumer can reach after overflow was reconstructed"), ReceiveGapFirstFrame(100, 98, Frame, Ring) <= Frame - Ring + 2);
++	return true;
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionInputControlRetireTest, "NetworkPrediction.FixedTickInputControl.MonotonicRetirement", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++bool FNetworkPredictionInputControlRetireTest::RunTest(const FString& Parameters)
++{
++	// Audit example (time dilation disabled): LastRecv = LastConsumed = 100, next packet covers [98,104).
++	// Stock assigned StartFrame - 1 = 97 and reopened consumed history; the cursor must never move backwards.
++	int32 LastRecv = 100, LastConsumed = 100; bool bRetired = false;
++	for (int32 Frame = 98; Frame < 104; ++Frame)
++	{
++		if (Frame <= LastRecv || Frame <= LastConsumed) continue; // already received/consumed: eaten
++		if (!bRetired) { LastConsumed = RetireDroppedFramesConsumedFrame(LastConsumed, Frame); bRetired = true; }
++		LastRecv = Frame;
++	}
++	TestEqual(TEXT("Overlapping packet keeps the consumed cursor"), LastConsumed, 100);
++	TestEqual(TEXT("All new commands remain unconsumed"), LastRecv - LastConsumed, 3);
++	TestEqual(TEXT("Non-overlapping packet retires exactly the dropped range"), RetireDroppedFramesConsumedFrame(100, 110), 109);
++	TestEqual(TEXT("Retirement never regresses"), RetireDroppedFramesConsumedFrame(120, 110), 120);
++	return true;
++}
++#endif
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionMinimalTransportTests.cpp b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionMinimalTransportTests.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..56f2e7bc7f01a85c868a204e78e9f8b4ce6c1f61
+--- /dev/null
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionMinimalTransportTests.cpp
+@@ -0,0 +1,103 @@
++// Copyright Epic Games, Inc. All Rights Reserved.
++#if WITH_DEV_AUTOMATION_TESTS
++#include "Misc/AutomationTest.h"
++#include "Components/ActorComponent.h"
++#include "NetworkPredictionDriver.h"
++#include "NetworkPredictionSerialization.h"
++#include "NetworkPredictionTickState.h"
++#include "Serialization/BitReader.h"
++#include "Serialization/BitWriter.h"
++#include "Services/NetworkPredictionInstanceData.h"
++
++namespace UE::Net::MinimalTransportTests
++{
++struct FState
++{
++	int32 Value = 0;
++	void NetSerialize(const FNetSerializeParams& P) { P.Ar << Value; }
++	void ToString(FAnsiStringBuilderBase& Out) const { Out.Appendf("%d", Value); }
++};
++struct FModel : FNetworkPredictionModelDef
++{
++	static constexpr FModelDefId ID = 1;
++	using StateTypes = TNetworkPredictionStateTypes<FState, FState, FState>;
++	using Driver = UActorComponent;
++	static const TCHAR* GetName() { return TEXT("MinimalTransportTest"); }
++};
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionProxyReplayLayoutTest,
++	"NetworkPrediction.Transport.ProxyAndPersonalReplayLayout",
++	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++bool FNetworkPredictionProxyReplayLayoutTest::RunTest(const FString&)
++{
++	using namespace UE::Net::MinimalTransportTests;
++	for (bool bPersonal : {false, true})
++	for (bool bHasReceipt : {false, true})
++	for (bool bHasInput : {false, true})
++	for (ENetRole Role : {ROLE_AutonomousProxy, ROLE_SimulatedProxy})
++	{
++		TModelDataStore<FModel> Store;
++		const FNetworkPredictionID ID(1);
++		Store.Instances.FindOrAdd(ID);
++		auto& Frames = Store.Frames.FindOrAdd(ID);
++		auto& Source = Frames.Buffer[100];
++		Source.InputCmd.Get()->Value = 111;
++		Source.SyncState.Get()->Value = 333;
++		Source.AuxState.Get()->Value = 555;
++		auto& Received = Store.ClientRecv.FindOrAdd(ID);
++		Received.NetRole = Role;
++		Received.ServerFrame = bHasReceipt ? 98 : INDEX_NONE;
++		Received.InputCmd.Get()->Value = 222;
++		Received.SyncState.Get()->Value = 444;
++		Received.AuxState.Get()->Value = 666;
++		FFixedTickState Tick;
++		Tick.PendingFrame = 100;
++		Tick.bSendInputToSimulatedProxies = bHasInput;
++		FBitWriter Writer(2048, true);
++		const FNetSerializeParams Send(Writer, nullptr);
++		if (bPersonal)
++			TFixedTickReplicator_SP<FModel>::NetSendClientReplay(Send, ID, &Store, &Tick);
++		else
++			TFixedTickReplicator_SP<FModel>::NetSend(Send, ID, &Store, &Tick);
++		TestFalse(TEXT("The production writer succeeds"), Writer.IsError());
++
++		FBitReader Reader(Writer.GetData(), Writer.GetNumBits());
++		const FNetSerializeParams Read(Reader, nullptr);
++		TClientRecvData<FModel> Decoded;
++		Decoded.InstanceIdx = Store.Instances.GetIndexChecked(ID);
++		FFixedTickState ReceiverTick;
++		// Deliberately disagree with the sender: the stream, not receiver settings, defines input presence.
++		ReceiverTick.bSendInputToSimulatedProxies = !bHasInput;
++		TFixedTickReplicator_SP<FModel>::NetRecv(Read, Decoded, &Store, &ReceiverTick);
++		const bool bAuthoritativeReceipt = bPersonal && bHasReceipt;
++		const int32 Input = !bHasInput ? 0 : bAuthoritativeReceipt && Role != ROLE_AutonomousProxy ? 222 : 111;
++		TestFalse(TEXT("The production reader stays aligned"), Reader.IsError());
++		TestEqual(TEXT("The payload is consumed exactly"), Reader.GetPosBits(), Writer.GetNumBits());
++		TestEqual(TEXT("Input policy is explicit in the payload"), Decoded.InputCmd.Get()->Value, Input);
++		TestEqual(TEXT("Sync state uses the recorded source"), Decoded.SyncState.Get()->Value, bAuthoritativeReceipt ? 444 : 333);
++		TestEqual(TEXT("Aux state uses the recorded source"), Decoded.AuxState.Get()->Value, bAuthoritativeReceipt ? 666 : 555);
++		TestEqual(TEXT("The frame labels the recorded state"), Decoded.ServerFrame, bAuthoritativeReceipt ? 98 : 100);
++	}
++	return true;
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionWorldInputPolicyTest,
++	"NetworkPrediction.Transport.WorldOwnedInputPolicy",
++	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++bool FNetworkPredictionWorldInputPolicyTest::RunTest(const FString&)
++{
++	FFixedTickState Ranked, Casual;
++	Ranked.InputControl.TargetBufferedFrames = 3;
++	Casual.InputControl.TargetBufferedFrames = 5;
++	Ranked.InputControl.bPauseOnFault = false;
++	Casual.InputControl.bPauseOnFault = true;
++	TestEqual(TEXT("Each world's buffer target is independent"),
++		UE::Net::FixedTickInputControl::BufferOffset(100, 100, Ranked.InputControl.TargetBufferedFrames), 3);
++	TestEqual(TEXT("The second world owns its own target"),
++		UE::Net::FixedTickInputControl::BufferOffset(100, 100, Casual.InputControl.TargetBufferedFrames), 5);
++	TestTrue(TEXT("The first world can synthesize one frame"), UE::Net::FixedTickInputControl::CanSynthesize(100, 100, Ranked.InputControl));
++	TestFalse(TEXT("The second world keeps its configured fault policy"), UE::Net::FixedTickInputControl::CanSynthesize(100, 100, Casual.InputControl));
++	return true;
++}
++#endif
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionDriver.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionDriver.h
+index b2d337e7bc61f041002f0933e0645b7c76ffda10..9f1b293ffb9531c9fa8fd6867fefc6a17247ab57 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionDriver.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionDriver.h
+@@ -373,6 +373,40 @@ struct FNetworkPredictionDriverBase
+ 	{
+ 		// FinalizeSmoothingFrame isn't required, but the driver/model won't get smoothed state
+ 	}
++
++	// -----------------------------------------------------------------------------------------------------------------------------------
++	//	SynthesizeInput (NP-007)
++	//
++	//	Server only. Called when the remote input buffer is empty and bFixedTickPauseOnFault is false: the missing frame has been
++	//	copied from the previous command and the driver may edit it (clear edge-triggered actions so they are not replayed).
++	//	Optional; without it the copied command is consumed as is.
++	// -----------------------------------------------------------------------------------------------------------------------------------
++
++	static void SynthesizeInput(DriverType* Driver, InputType* InputCmd)
++	{
++		CallSynthesizeInputMemberFunc(Driver, InputCmd);
++	}
++
++	struct CSynthesizeInputMemberFuncable
++	{
++		template <typename InDriverType, typename...>
++		auto Requires(InDriverType* Driver, InputType* I) -> decltype(Driver->SynthesizeInput(I));
++	};
++
++	static constexpr bool HasSynthesizeInput = TModels_V<CSynthesizeInputMemberFuncable, DriverType, InputType>;
++
++	template<bool HasFunc=HasSynthesizeInput>
++	static typename TEnableIf<HasFunc>::Type CallSynthesizeInputMemberFunc(DriverType* Driver, InputType* InputCmd)
++	{
++		npCheckSlow(Driver);
++		Driver->SynthesizeInput(InputCmd);
++	}
++
++	template<bool HasFunc=HasSynthesizeInput>
++	static typename TEnableIf<!HasFunc>::Type CallSynthesizeInputMemberFunc(DriverType* Driver, InputType* InputCmd)
++	{
++		// Optional: the copied previous command is consumed unchanged.
++	}
+ 	
+ 
+ 	// -----------------------------------------------------------------------------------------------------------------------------------
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionInputControl.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionInputControl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..babf162bb9c2ec7379304ce39ab557011deb4038
+--- /dev/null
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionInputControl.h
+@@ -0,0 +1,138 @@
++// Copyright Epic Games, Inc. All Rights Reserved.
++#pragma once
++
++#include "CoreMinimal.h"
++
++/**
++ * Fixed-tick server input-buffer control. Each world's tick state owns its parameters.
++ * UNetworkPredictionWorldManager fills them from FNetworkPredictionSettings. Every default reproduces the
++ * stock engine behavior so projects that do not set anything are unaffected.
++ */
++namespace UE::Net::FixedTickInputControl
++{
++	struct FParams
++	{
++		/** Frames the server keeps buffered ahead of consumption; the stock engine uses 2. */
++		int32 TargetBufferedFrames = 2;
++		/** Stock: the fault limit grows by one each time the buffer runs dry. */
++		bool bFaultLimitEscalation = true;
++		/** Stock: an empty buffer pauses consumption until FaultLimit frames arrive. False: synthesize the frame from the previous input and keep consuming. */
++		bool bPauseOnFault = true;
++		/**
++		 * How many frames beyond the last received one may be synthesized before falling back to the pause. The client's pending frame
++		 * is always at least one past its last sent frame, so 1 is provably safe; more can make the server ack a frame the client has
++		 * not produced yet (client-side ensure LastConsumedInputFrame <= PendingFrame) when the client itself stalls.
++		 */
++		int32 MaxSynthesizedFramesAheadOfReceive = 1;
++		/** 0 = stock dilation formula. > 0 = bounded proportional dilation with this cap (percent). */
++		float DilationMaxPercent = 0.f;
++		float DilationGainPercentPerFrame = 1.f;
++		int32 DilationDeadbandFrames = 0;
++		/** Exponential filter on the observed buffer offset; 1 = unfiltered (stock). */
++		float ObservationFilterAlpha = 1.f;
++		/** 0 = off. Otherwise a buffer deeper than target + threshold for HoldFrames consecutive ticks is skipped forward to target (lifecycle baseline transition). */
++		int32 BaselineSkipThresholdFrames = 0;
++		int32 BaselineSkipHoldFrames = 0;
++		/**
++		 * Stock: a fresh instance leaves LastConsumedFrame at -1 until the 32-slot ring buffer overflows, then consumes from 31 frames
++		 * behind and waits for the sustained-excess trim. True: the first consumption starts TargetBufferedFrames behind the last received
++		 * frame (never before the first received one), so a join, spawn or possession costs one client rebase instead of two.
++		 */
++		bool bExplicitInitialFill = false;
++	};
++
++	/** Positive when starved, negative when over-buffered, zero at the target (same sign convention as the stock code). */
++	inline int32 BufferOffset(int32 LastConsumedFrame, int32 LastReceivedFrame, int32 TargetFrames)
++	{
++		return LastConsumedFrame - LastReceivedFrame + FMath::Max(1, TargetFrames);
++	}
++
++	inline float FilterObservation(float Previous, bool bHasPrevious, float Raw, float Alpha)
++	{
++		const float A = FMath::Clamp(Alpha, 0.f, 1.f);
++		return bHasPrevious ? Previous + (Raw - Previous) * A : Raw;
++	}
++
++	/** Bounded proportional dilation around a deadband. Returns 1 inside the deadband; > 1 slows the client (over-buffered), < 1 speeds it up. */
++	inline float BoundedDilation(float FilteredOffset, const FParams& P)
++	{
++		const float Dead = static_cast<float>(FMath::Max(0, P.DilationDeadbandFrames));
++		if (FMath::Abs(FilteredOffset) <= Dead) return 1.f;
++		const float Excess = FilteredOffset - FMath::Sign(FilteredOffset) * Dead;
++		const float Max = FMath::Clamp(P.DilationMaxPercent, 0.f, 50.f) * 0.01f;
++		const float Change = FMath::Clamp(P.DilationGainPercentPerFrame * 0.01f * (-Excess), -Max, Max);
++		return 1.f + Change;
++	}
++
++	/**
++	 * Synthesis contract (verified against TFixedTickReplicator_Server::NetSend and the fixed-tick frame advance):
++	 * the client sends command frames [PendingFrame - N, PendingFrame), so its highest sent frame R satisfies R <= P_send - 1,
++	 * and PendingFrame only increments within a generation, so P_apply >= P_send. Synthesizing at most one frame past R gives
++	 * C' <= R + 1 <= P_send <= P_apply, which is the acknowledgement inequality the client ensures on receive. Values above one
++	 * are therefore not supported at runtime regardless of the setting. Preconditions: pause mode off, both frames valid,
++	 * and the buffer genuinely empty (consumed has caught up with received). Wide arithmetic; never called with garbage indices.
++	 */
++	inline bool CanSynthesize(int32 LastConsumedFrame, int32 LastReceivedFrame, const FParams& P)
++	{
++		if (P.bPauseOnFault || LastConsumedFrame < 0 || LastReceivedFrame < 0) return false;
++		const int64 AheadOfReceive = static_cast<int64>(LastConsumedFrame) - static_cast<int64>(LastReceivedFrame);
++		if (AheadOfReceive < 0) return false; // buffer not empty: nothing to synthesize
++		const int64 Bound = FMath::Clamp(static_cast<int64>(P.MaxSynthesizedFramesAheadOfReceive), int64(0), int64(1));
++		return AheadOfReceive < Bound && LastConsumedFrame < MAX_int32 - 1;
++	}
++
++	/** True when the buffered depth has exceeded target + threshold for HoldFrames consecutive checks. HoldCount is caller-owned state. */
++	inline bool ShouldBaselineSkip(int32 BufferedFrames, int32& HoldCount, const FParams& P)
++	{
++		if (P.BaselineSkipThresholdFrames <= 0) { HoldCount = 0; return false; }
++		if (BufferedFrames > FMath::Max(1, P.TargetBufferedFrames) + P.BaselineSkipThresholdFrames) ++HoldCount; else HoldCount = 0;
++		return HoldCount >= FMath::Max(1, P.BaselineSkipHoldFrames);
++	}
++
++	/**
++	 * First consumption point for a fresh instance: TargetFrames behind the last received frame, never before the first received frame
++	 * (only received slots are ever consumed). INDEX_NONE when there is nothing to consume yet; the caller retries on the next tick.
++	 */
++	inline int32 InitialFillConsumedFrame(int32 FirstReceivedFrame, int32 LastReceivedFrame, int32 TargetFrames)
++	{
++		if (FirstReceivedFrame < 0 || LastReceivedFrame < FirstReceivedFrame)
++		{
++			return INDEX_NONE;
++		}
++		return FMath::Max(LastReceivedFrame - FMath::Max(1, TargetFrames), FirstReceivedFrame - 1);
++	}
++
++	/**
++	 * NP-012: validates the client PendingFrame read from an owner input payload before any arithmetic or state change.
++	 * Client frames are non-negative; the headroom keeps every later "+1" and range computation on received frames in range.
++	 * No small absolute ceiling is applied: fresh mid-session registration and genuinely delayed traffic must keep working.
++	 */
++	inline bool IsValidReceiveEndFrame(int32 EndFrame, int32 InputsPerSend, int32 Capacity)
++	{
++		return EndFrame >= 0 && InputsPerSend >= 0 && Capacity > 0 && EndFrame <= MAX_int32 - Capacity;
++	}
++
++	/**
++	 * NP-012: first frame of the gap to reconstruct before a newly received Frame, or INDEX_NONE when there is none.
++	 * The gap starts after the last known command: the last received one, or the last consumed/synthesized one when starved.
++	 * It is bounded by the retained ring: frames more than Capacity - 1 behind Frame would be overwritten by the ring and
++	 * discarded by the consumer's overflow rule before they could be consumed, so reconstructing them is wasted work.
++	 * Work is therefore at most Capacity - 1 frames whatever frame number the payload claims.
++	 */
++	inline int32 ReceiveGapFirstFrame(int32 LastReceivedFrame, int32 LastConsumedFrame, int32 Frame, int32 Capacity)
++	{
++		const int64 LastKnown = FMath::Max<int64>(LastReceivedFrame, LastConsumedFrame);
++		if (LastKnown < 0 || Capacity <= 0) return INDEX_NONE;
++		const int64 First = FMath::Max<int64>(LastKnown + 1, static_cast<int64>(Frame) - Capacity + 1);
++		return First < Frame ? static_cast<int32>(First) : INDEX_NONE;
++	}
++
++	/**
++	 * NP-012: consumed cursor after starvation recovery with time dilation disabled. The dropped range ends just before the first
++	 * newly received command; the cursor never moves backwards (a redundant send can start before already consumed frames).
++	 */
++	inline int32 RetireDroppedFramesConsumedFrame(int32 LastConsumedFrame, int32 FirstNewFrame)
++	{
++		return FMath::Max(LastConsumedFrame, FirstNewFrame - 1);
++	}
++}
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSerialization.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSerialization.h
+index 3b002911e5ca7dd10ddab1d159525510a954aceb..b62db281e3f0e68b7b5beeff2213fe0af4ce4f2c 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSerialization.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSerialization.h
+@@ -5,6 +5,7 @@
+ 
+ #include "Net/UnrealNetwork.h" // For MakeRelative
+ #include "NetworkPredictionCVars.h"
++#include "NetworkPredictionInputControl.h"
+ #include "NetworkPredictionReplicationProxy.h"
+ #include "NetworkPredictionTickState.h"
+ #include "NetworkPredictionTrace.h"
+@@ -127,14 +128,30 @@ public:
+ 	// ------------------------------------------------------------------------------------------------------------
+ 	// TFixedTickReplicator_Server::NetRecv Server Receiving from AP client
+ 	// ------------------------------------------------------------------------------------------------------------
+-	static void NetRecv(const FNetSerializeParams& P, TServerRecvData_Fixed<ModelDef>& ServerRecvData, TModelDataStore<ModelDef>* DataStore, FFixedTickState* TickState)
++	static void NetRecv(const FNetSerializeParams& P, TServerRecvData_Fixed<ModelDef>& ServerRecvData, TModelDataStore<ModelDef>* DataStore, FFixedTickState* TickState,
++		typename ModelDef::Driver* Driver = nullptr)
+ 	{
+ 		FArchive& Ar = P.Ar;
+ 		NETSIM_CHECKSUM(Ar);
+ 
+ 		const int32 EndFrame = FNetworkPredictionSerialization::ReadCompressedFrame(Ar, ServerRecvData.LastRecvFrame); // 1. StartFrame
++
++		// NP-012: EndFrame is the client's PendingFrame, taken from an owner payload. Validate it before any arithmetic or mutation:
++		// client frames are non-negative, and the headroom keeps every later "+1"/range computation on received frames in range.
++		// Rejected payloads are consumed so the archive stays aligned; buffers and cursors are left untouched.
++		const int32 Capacity = ServerRecvData.InputBuffer.Capacity();
++		if (!UE::Net::FixedTickInputControl::IsValidReceiveEndFrame(EndFrame, NumInputsPerSend, Capacity))
++		{
++			for (int32 Index = 0; Index < NumInputsPerSend; ++Index)
++			{
++				EatCmd(P);
++			}
++			return;
++		}
++
+ 		const int32 StartFrame = EndFrame - NumInputsPerSend;
+ 		const bool bIsStarvedForInput = ServerRecvData.LastRecvFrame <= ServerRecvData.LastConsumedFrame;
++		bool bRetiredDroppedFrames = false;
+ 
+ 		for (int32 Frame=StartFrame; Frame < EndFrame; ++Frame)
+ 		{
+@@ -144,25 +161,20 @@ public:
+ 			}
+ 			else
+ 			{
+-				if (!bIsStarvedForInput)
+-				{
+-					for (int32 DroppedFrame = ServerRecvData.LastRecvFrame+1; DroppedFrame < Frame; ++DroppedFrame)
+-					{
+-						UE_NP_TRACE_SYSTEM_FAULTF("Gap in input stream detected on server. Client frames involved: LastConsumedFrame: %d LastRecvFrame: %d. DroppedFrame: %d", ServerRecvData.LastConsumedFrame, ServerRecvData.LastRecvFrame, DroppedFrame);
+-						if (DroppedFrame > 0)
+-						{
+-							// FixedTick can't skip frames like independent, so copy previous input
+-							ServerRecvData.InputBuffer[DroppedFrame] = ServerRecvData.InputBuffer[DroppedFrame-1];
+-						}
+-					}
+-				}
+-				else
++				if (bIsStarvedForInput)
+ 				{
+ 
+ 					if (!NetworkPredictionCVars::EnableTimeDilation->GetBool())
+ 					{
+-						UE_NP_TRACE_SYSTEM_FAULTF("Recovering from input stream starvation on server. Advancing over dropped client frames [%d-%d]", ServerRecvData.LastConsumedFrame + 1, StartFrame - 1);
+-						ServerRecvData.LastConsumedFrame = StartFrame - 1;
++						// NP-012: retire the dropped range once, up to (not including) the first newly received command, and never
++						// move the cursor backwards. StartFrame - 1 could reopen consumed history when the redundant send overlaps it,
++						// and repeating this for later frames of the same packet would retire commands that were just received.
++						if (!bRetiredDroppedFrames)
++						{
++							UE_NP_TRACE_SYSTEM_FAULTF("Recovering from input stream starvation on server. Advancing over dropped client frames [%d-%d]", ServerRecvData.LastConsumedFrame + 1, Frame - 1);
++							ServerRecvData.LastConsumedFrame = UE::Net::FixedTickInputControl::RetireDroppedFramesConsumedFrame(ServerRecvData.LastConsumedFrame, Frame);
++							bRetiredDroppedFrames = true;
++						}
+ 					}
+ 					else
+ 					{
+@@ -170,10 +182,41 @@ public:
+ 					}
+ 				}
+ 
++				// FixedTick can't skip frames like independent, so every unreceived frame between the last known command and this
++				// one is reconstructed before it can be consumed. The last known command is the last received one, or, when starved,
++				// the last consumed/synthesized one; frames after it would otherwise hold a ring slot from Capacity frames earlier.
++				// Using the larger cursor also keeps later frames of this packet from overwriting commands just received.
++				// NP-012: work is bounded by the retained ring. Anything older than Capacity frames behind this command would be
++				// overwritten by the ring and discarded by the input service's overflow rule before it could be consumed.
++				// Reconstructed frames were never sent by the client, so they go through the same driver policy as starvation
++				// synthesis: continuous intent carries over, edge-triggered actions (jump presses, shot tokens) are cleared.
++				{
++					const int32 FirstGapFrame = UE::Net::FixedTickInputControl::ReceiveGapFirstFrame(ServerRecvData.LastRecvFrame, ServerRecvData.LastConsumedFrame, Frame, Capacity);
++					if (FirstGapFrame != INDEX_NONE)
++					{
++						const int32 LastKnownFrame = FMath::Max(ServerRecvData.LastRecvFrame, ServerRecvData.LastConsumedFrame);
++
++						// Copy before filling: with a gap wider than the ring the fill wraps onto the source slot.
++						TConditionalState<InputType> Reconstructed = ServerRecvData.InputBuffer[LastKnownFrame];
++						if (Driver)
++						{
++							FNetworkPredictionDriver<ModelDef>::SynthesizeInput(Driver, Reconstructed.Get());
++						}
++						for (int32 DroppedFrame = FirstGapFrame; DroppedFrame < Frame; ++DroppedFrame)
++						{
++							ServerRecvData.InputBuffer[DroppedFrame] = Reconstructed;
++						}
++					}
++				}
++
+ 				npEnsure(Frame >= 0);
+ 
+ 				FNetworkPredictionDriver<ModelDef>::NetSerialize(ServerRecvData.InputBuffer[Frame], P); // 2. InputCmd
+ 
++				if (ServerRecvData.FirstRecvFrame == INDEX_NONE)
++				{
++					ServerRecvData.FirstRecvFrame = Frame; // NP-007: bound for the explicit initial fill
++				}
+ 				ServerRecvData.LastRecvFrame = Frame;
+ 
+ 				// Trace what we received
+@@ -200,7 +243,7 @@ public:
+ 
+ 		const int32 EndFrame = TickState->PendingFrame; // PendingFrame doesn't have an input written until right before it ticks, so don't send it's contents
+ 		const int32 StartFrame = EndFrame - NumInputsPerSend;
+-		
++
+ 		for (int32 Frame = StartFrame; Frame < EndFrame; ++Frame)
+ 		{
+ 			if (Frame < 0)
+@@ -266,7 +309,7 @@ public:
+ 			ServerRecvData.LastConsumedFrame = StartFrame-1;
+ 			ServerRecvData.LastRecvFrame = StartFrame-1;
+ 		}
+-		
++
+ 		int32 ExpectedTimeMS = ServerRecvData.TotalSimTimeMS; // SimTime we expect to process next command at
+ 		for (int32 Frame=ServerRecvData.LastConsumedFrame+1; Frame >= 0 && Frame <= ServerRecvData.LastRecvFrame; ++Frame)
+ 		{
+@@ -298,7 +341,7 @@ public:
+ 				// Trace what we received
+ 				const int32 ExpectedFrameDelay = ServerRecvData.LastRecvFrame - ServerRecvData.LastConsumedFrame;
+ 				const int32 ExpectedConsumeFrame = ServerRecvData.PendingFrame + ExpectedFrameDelay;
+-				
++
+ 				npEnsure(ExpectedConsumeFrame >= 0);
+ 				UE_NP_TRACE_NET_RECV(ExpectedConsumeFrame, ExpectedTimeMS);
+ 				UE_NP_TRACE_USER_STATE_INPUT(ModelDef, ServerRecvData.InputBuffer[Frame].InputCmd.Get());
+@@ -386,7 +429,7 @@ public:
+ 
+ 		FNetworkPredictionDriver<ModelDef>::NetSerialize(ClientRecvState.SyncState, P);	// 1. Sync
+ 		FNetworkPredictionDriver<ModelDef>::NetSerialize(ClientRecvState.AuxState, P);	// 2. Aux
+-		
++
+ 		UE_NP_TRACE_USER_STATE_SYNC(ModelDef, ClientRecvState.SyncState.Get());
+ 		UE_NP_TRACE_USER_STATE_AUX(ModelDef, ClientRecvState.AuxState.Get());
+ 	}
+@@ -415,7 +458,7 @@ public:
+ 	static void NetRecv(const FNetSerializeParams& P, TClientRecvData<ModelDef>& ClientRecvState, TModelDataStore<ModelDef>* DataStore, FFixedTickState* TickState)
+ 	{
+ 		FArchive& Ar = P.Ar;
+-		
++
+ 		const int32 LastConsumedInputFrame = FNetworkPredictionSerialization::ReadCompressedFrame(Ar, TickState->PendingFrame); // 1. Last Consumed (Client) Input Frame
+ 		const int32 ServerFrame = FNetworkPredictionSerialization::ReadCompressedFrame(Ar, TickState->PendingFrame + TickState->Offset); // 2. Server's Frame
+ 
+@@ -455,7 +498,7 @@ public:
+ 
+ 			// There for:
+ 			// LastConsumedInputFrame + 1 + Offset = ServerFrame.
+-			
++
+ 			TickState->Offset = ServerFrame - LastConsumedInputFrame - 1;
+ 		}
+ 
+@@ -502,7 +545,8 @@ public:
+ 		FNetworkPredictionSerialization::WriteCompressedFrame(Ar, LastConsumedFrame); // 1. Last Consumed Input Frame (Client's frame)
+ 		FNetworkPredictionSerialization::WriteCompressedFrame(Ar, PendingFrame); // 2. PendingFrame (Server's frame)
+ 
+-		int32 BufferOffset = LastConsumedFrame - LastReceivedFrame + 2;
++		const UE::Net::FixedTickInputControl::FParams& ControlParams = TickState->InputControl;
++		int32 BufferOffset = UE::Net::FixedTickInputControl::BufferOffset(LastConsumedFrame, LastReceivedFrame, ControlParams.TargetBufferedFrames);
+ 
+ 		if (!NetworkPredictionCVars::AllowTimeDilationEscalation->GetBool())
+ 		{
+@@ -518,7 +562,22 @@ public:
+ 		float CalculatedTimeDilation = 1.f;
+ 		bool HasTimeDilation = false;
+ 
+-		if (BufferOffset != 0)
++		if (ControlParams.DilationMaxPercent > 0.f)
++		{
++			// NP-007: bounded proportional control on a filtered observation with a deadband. No escalation term.
++			const int32 RawOffset = (LastReceivedFrame == INDEX_NONE || LastConsumedFrame == INDEX_NONE) ? 0
++				: UE::Net::FixedTickInputControl::BufferOffset(LastConsumedFrame, LastReceivedFrame, ControlParams.TargetBufferedFrames);
++			if (ServerRecvState)
++			{
++				ServerRecvState->FilteredBufferOffset = UE::Net::FixedTickInputControl::FilterObservation(ServerRecvState->FilteredBufferOffset, ServerRecvState->bHasFilteredBufferOffset, static_cast<float>(RawOffset), ControlParams.ObservationFilterAlpha);
++				ServerRecvState->bHasFilteredBufferOffset = true;
++			}
++			const float Filtered = ServerRecvState ? ServerRecvState->FilteredBufferOffset : static_cast<float>(RawOffset);
++			CalculatedTimeDilation = UE::Net::FixedTickInputControl::BoundedDilation(Filtered, ControlParams);
++			HasTimeDilation = !FMath::IsNearlyEqual(CalculatedTimeDilation, 1.f, 0.0005f);
++			if (!HasTimeDilation) CalculatedTimeDilation = 0.f;
++		}
++		else if (BufferOffset != 0)
+ 		{
+ 			const float TimeDilationDecay = FMath::Clamp(1.0f - (NetworkPredictionCVars::TimeDilationEscalationDecay->GetFloat() * FMath::Abs(BufferOffset)), NetworkPredictionCVars::TimeDilationEscalationDecayMax->GetFloat(), 1.0f);
+ 			CalculatedTimeDilation = 1.0f + ((NetworkPredictionCVars::TimeDilationAmount->GetFloat() * -BufferOffset) * TimeDilationDecay);
+@@ -531,7 +590,7 @@ public:
+ 		}
+ 
+ 		Ar.SerializeBits(&HasTimeDilation, 1); // 3. Whether we have active time dilation. Most of the time we don't, so we can avoid sending the int16 over the network.
+-		
++
+ 		if (HasTimeDilation)
+ 		{
+ 			int16 NetworkTimeDilation = FMath::RoundToInt(CalculatedTimeDilation * TimeDilationNetSerializationScale);
+@@ -582,7 +641,7 @@ public:
+ 
+ 		TInstanceData<ModelDef>& InstanceData = DataStore->Instances.GetByIndexChecked(ServerRecvData.InstanceIdx);
+ 		TInstanceFrameState<ModelDef>& Frames = DataStore->Frames.GetByIndexChecked(ServerRecvData.FramesIdx);
+-		
++
+ 		TCommonReplicator_AP<ModelDef>::NetSend(P, InstanceData, Frames.Buffer[ServerRecvData.PendingFrame]); // 3. Common
+ 	}
+ };
+@@ -611,7 +670,14 @@ public:
+ 		FArchive& Ar = P.Ar;
+ 		NETSIM_CHECKSUM(Ar);
+ 
+-		FNetworkPredictionDriver<ModelDef>::NetSerialize(ClientRecvState.InputCmd, P);	// 1. Input
++		// The sender owns the policy. Live and recorded payloads carry the same presence bit;
++		// the receiver never guesses their layout from another world's or process's settings.
++		bool bHasInput = false;
++		Ar.SerializeBits(&bHasInput, 1);
++		if (bHasInput)
++		{
++			FNetworkPredictionDriver<ModelDef>::NetSerialize(ClientRecvState.InputCmd, P);	// 1. Input
++		}
+ 		FNetworkPredictionDriver<ModelDef>::NetSerialize(ClientRecvState.SyncState, P);	// 2. Sync
+ 		FNetworkPredictionDriver<ModelDef>::NetSerialize(ClientRecvState.AuxState, P);	// 3. Aux
+ 
+@@ -619,8 +685,8 @@ public:
+ 		UE_NP_TRACE_USER_STATE_SYNC(ModelDef, ClientRecvState.SyncState.Get());
+ 		UE_NP_TRACE_USER_STATE_AUX(ModelDef, ClientRecvState.AuxState.Get());
+ 	}
+-	
+-	static void NetSend(const FNetSerializeParams& P, FNetworkPredictionID ID, TModelDataStore<ModelDef>* DataStore, TInstanceData<ModelDef>* InstanceData, int32 PendingFrame)
++
++	static void NetSend(const FNetSerializeParams& P, FNetworkPredictionID ID, TModelDataStore<ModelDef>* DataStore, TInstanceData<ModelDef>* InstanceData, int32 PendingFrame, bool bHasInput = true)
+ 	{
+ 		npCheckSlow(InstanceData);
+ 
+@@ -631,7 +697,11 @@ public:
+ 		npCheckSlow(Frames);
+ 
+ 		typename TInstanceFrameState<ModelDef>::FFrame& FrameData = Frames->Buffer[PendingFrame];
+-		FNetworkPredictionDriver<ModelDef>::NetSerialize(FrameData.InputCmd, P);	// 1. Input
++		Ar.SerializeBits(&bHasInput, 1);
++		if (bHasInput)
++		{
++			FNetworkPredictionDriver<ModelDef>::NetSerialize(FrameData.InputCmd, P);	// 1. Input
++		}
+ 		FNetworkPredictionDriver<ModelDef>::NetSerialize(FrameData.SyncState, P);	// 2. Sync
+ 		FNetworkPredictionDriver<ModelDef>::NetSerialize(FrameData.AuxState, P);	// 3. Aux
+ 	}
+@@ -655,7 +725,7 @@ public:
+ 		TickState->Interpolation.LatestRecvFrameSP = FMath::Max(TickState->Interpolation.LatestRecvFrameSP, ClientRecvState.ServerFrame);
+ 
+ 		UE_NP_TRACE_NET_RECV(ClientRecvState.ServerFrame, ClientRecvState.ServerFrame * TickState->FixedStepMS);
+-		
++
+ 		TCommonReplicator_SP<ModelDef>::NetRecv(P, ClientRecvState, DataStore); // 2, Common
+ 
+ 		npEnsureSlow(ClientRecvState.InstanceIdx >= 0);
+@@ -675,14 +745,45 @@ public:
+ 
+ 		TInstanceData<ModelDef>* Instance = DataStore->Instances.Find(ID);
+ 		npCheckSlow(Instance);
+-		
++
+ 		FNetworkPredictionSerialization::WriteCompressedFrame(P.Ar, PendingFrame); // 1. PendingFrame (Server's frame)
+-		
+-		TCommonReplicator_SP<ModelDef>::NetSend(P, ID, DataStore, Instance, PendingFrame); // 2. Common
++
++		TCommonReplicator_SP<ModelDef>::NetSend(P, ID, DataStore, Instance, PendingFrame, TickState->bSendInputToSimulatedProxies); // 2. Common
+ 
+ 		const bool bSerializeCueFrames = true; // Fixed tick can use Frame numbers for SP serialization
+ 		Instance->CueDispatcher->NetSendSavedCues(P.Ar, ENetSimCueReplicationTarget::SimulatedProxy | ENetSimCueReplicationTarget::Interpolators, bSerializeCueFrames); // 3. NetSimCues
+ 	}
++	// Personal recordings persist received state and the matching server clock. An interpolator does not own
++	// a simulation frame at PendingFrame, and a predicting client's PendingFrame is in a different clock domain.
++	static void NetSendClientReplay(const FNetSerializeParams& P, FNetworkPredictionID ID, TModelDataStore<ModelDef>* DataStore, const FFixedTickState* TickState)
++	{
++		auto& Received = *DataStore->ClientRecv.Find(ID);
++		if (Received.ServerFrame == INDEX_NONE)
++		{
++			// Initial seeded state before the first authoritative receive.
++			FNetworkPredictionSerialization::WriteCompressedFrame(P.Ar, FMath::Max(0, TickState->PendingFrame + TickState->Offset));
++			TCommonReplicator_SP<ModelDef>::NetSend(P, ID, DataStore, DataStore->Instances.Find(ID), TickState->PendingFrame, TickState->bSendInputToSimulatedProxies);
++		}
++		else
++		{
++			FNetworkPredictionSerialization::WriteCompressedFrame(P.Ar, Received.ServerFrame);
++			NETSIM_CHECKSUM(P.Ar);
++			bool bHasInput = TickState->bSendInputToSimulatedProxies;
++			P.Ar.SerializeBits(&bHasInput, 1);
++			if (bHasInput && Received.NetRole == ROLE_AutonomousProxy)
++			{
++				// AP snapshots carry no input from the server. Preserve the input available on this client.
++				auto& Frame = DataStore->Frames.Find(ID)->Buffer[TickState->PendingFrame];
++				FNetworkPredictionDriver<ModelDef>::NetSerialize(Frame.InputCmd, P);
++			}
++			else if (bHasInput) FNetworkPredictionDriver<ModelDef>::NetSerialize(Received.InputCmd, P);
++			FNetworkPredictionDriver<ModelDef>::NetSerialize(Received.SyncState, P);
++			FNetworkPredictionDriver<ModelDef>::NetSerialize(Received.AuxState, P);
++		}
++		// Received/predicted cues are not authoritative saved-cue history. Do not fabricate or replay them twice.
++		FNetSimCueTypeId NumCues = 0;
++		P.Ar << NumCues;
++	}
+ };
+ 
+ template<typename InModelDef>
+@@ -699,7 +800,7 @@ public:
+ 	{
+ 		FNetworkPredictionSerialization::SerializeTimeMS(P.Ar, ClientRecvState.SimTimeMS); // 1. ServerTotalSimTime
+ 
+-		
++
+ #if UE_NP_TRACE_ENABLED
+ 		int32 TraceSimTime = 0;
+ 		FNetworkPredictionSerialization::SerializeTimeMS(P.Ar, TraceSimTime); // 2. ServerTotalSimTime
+@@ -710,7 +811,7 @@ public:
+ 		// SP timestamps drive independent interpolation
+ 		// (AP frame/time can't help here - that is the nature of independent ticking!)
+ 		TickState->Interpolation.LatestRecvTimeMS = FMath::Max(TickState->Interpolation.LatestRecvTimeMS, ClientRecvState.SimTimeMS);
+-		
++
+ 		// This is kinda wrong but not clear what it should be. The server's frame# is irrelevant in independent tick for SPs.
+ 		// Should we not trace it and have insights handle this case explicitly? Or guess where it would go roughly?
+ 		// Just tracing it as "latest" for now.
+@@ -718,7 +819,7 @@ public:
+ 		npEnsure(TraceFrame >= 0);
+ 
+ 		UE_NP_TRACE_NET_RECV(TraceFrame, TraceSimTime);
+-		
++
+ 		TCommonReplicator_SP<ModelDef>::NetRecv(P, ClientRecvState, DataStore); // 3. Common
+ 
+ 		npEnsureSlow(ClientRecvState.InstanceIdx >= 0);
+@@ -731,9 +832,9 @@ public:
+ 	// ------------------------------------------------------------------------------------------------------------
+ 	// Server sends to SP Client
+ 	// ------------------------------------------------------------------------------------------------------------
+-	
++
+ 	// For locally controlled/ticked actors on the server
+-	
++
+ 	static void NetSend(const FNetSerializeParams& P, FNetworkPredictionID ID, TModelDataStore<ModelDef>* DataStore, const FVariableTickState* TickState)
+ 	{
+ 		const int32 TotalSimTime = TickState->Frames[TickState->PendingFrame].TotalMS;
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSettings.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSettings.h
+index 8d7dcfb1ed74ff5eee115f46f1ad7ac2442914b4..287ad57ee5b0908544691390d87b6d9d3a546e5e 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSettings.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSettings.h
+@@ -65,10 +65,59 @@ struct FNetworkPredictionSettings
+ 	UPROPERTY(config, EditAnywhere, Category = FixedTick)
+ 	ENetworkLOD SimulatedProxyNetworkLOD = ENetworkLOD::ForwardPredict;
+ 
++	// NP-010 (Retake): the simulated-proxy replicator sends the input command with every frame. Interpolated proxies never simulate it,
++	// so when SimulatedProxyNetworkLOD is Interpolated and this is false the input is left out (Retake: 460 to 1,050 of 1,780 bits per
++	// frame). The sender encodes presence in the payload; decoding never depends on the receiver's local setting.
++	UPROPERTY(config, EditAnywhere, Category = FixedTick)
++	bool bSendInputCmdToInterpolatedProxies = true;
++
+ 	// If enabled, the fixed tick smoothing service will be active, allowing drivers to receive smoothly interpolated updates for any locally-simulated objects (including forward-predicted sim proxies).
+ 	UPROPERTY(config, EditAnywhere, Category = FixedTick)
+ 	bool bEnableFixedTickSmoothing = false;
+ 
++	// NP-007: fixed-tick server input-buffer control. Every default reproduces the stock behavior.
++	// Frames the server keeps buffered ahead of consumption (stock: 2).
++	UPROPERTY(config, EditAnywhere, Category = FixedTick, meta = (ClampMin = 1, ClampMax = 16))
++	int32 FixedTickTargetBufferedInputFrames = 2;
++
++	// Stock: the remote input fault limit grows by one each time the buffer runs dry, up to MaximumRemoteInputFaultLimit.
++	UPROPERTY(config, EditAnywhere, Category = FixedTick)
++	bool bFixedTickFaultLimitEscalation = true;
++
++	// Stock: an empty input buffer pauses consumption until FaultLimit frames are buffered. False: the missing frame is synthesized from the previous command (drivers may clear edge actions via SynthesizeInput) and consumption continues, so a server hitch does not shift the client's offset.
++	UPROPERTY(config, EditAnywhere, Category = FixedTick)
++	bool bFixedTickPauseOnFault = true;
++
++	// With bFixedTickPauseOnFault=false: frames that may be synthesized beyond the last received one before pausing anyway. Only 0 or 1 are supported and the runtime clamps to 1: the client sends frames up to PendingFrame-1 and PendingFrame never moves backwards within a generation, so one synthesized frame can never be a frame the client has not produced. Higher values would acknowledge unproduced client input.
++	UPROPERTY(config, EditAnywhere, Category = FixedTick, meta = (ClampMin = 0, ClampMax = 1))
++	int32 FixedTickMaxSynthesizedFramesAheadOfReceive = 1;
++
++	// 0: stock time-dilation formula (np.TimeDilation.* cvars). > 0: bounded proportional dilation with this cap in percent, no escalation term.
++	UPROPERTY(config, EditAnywhere, Category = FixedTick, meta = (ClampMin = 0, ClampMax = 50))
++	float FixedTickDilationMaxPercent = 0.f;
++
++	UPROPERTY(config, EditAnywhere, Category = FixedTick, meta = (ClampMin = 0, ClampMax = 50))
++	float FixedTickDilationGainPercentPerFrame = 1.f;
++
++	UPROPERTY(config, EditAnywhere, Category = FixedTick, meta = (ClampMin = 0, ClampMax = 8))
++	int32 FixedTickDilationDeadbandFrames = 0;
++
++	// Exponential filter applied to the observed buffer offset before dilation (1 = unfiltered, stock).
++	UPROPERTY(config, EditAnywhere, Category = FixedTick, meta = (ClampMin = 0.01, ClampMax = 1))
++	float FixedTickObservationFilterAlpha = 1.f;
++
++	// 0: off. Otherwise a buffer deeper than target + this for FixedTickBaselineSkipHoldFrames consecutive ticks is skipped forward to the target: a lifecycle baseline transition after spawn/possession/hitch instead of draining for many seconds.
++	UPROPERTY(config, EditAnywhere, Category = FixedTick, meta = (ClampMin = 0, ClampMax = 30))
++	int32 FixedTickBaselineSkipThresholdFrames = 0;
++
++	UPROPERTY(config, EditAnywhere, Category = FixedTick, meta = (ClampMin = 0, ClampMax = 500))
++	int32 FixedTickBaselineSkipHoldFrames = 0;
++
++	// False (stock): a fresh instance is consumed only after the 32-slot input ring overflows (31 frames behind), then trimmed by the baseline skip.
++	// True: the first consumption starts FixedTickTargetBufferedInputFrames behind the last received frame, so join/spawn/possession costs one rebase.
++	UPROPERTY(config, EditAnywhere, Category = FixedTick)
++	bool bFixedTickExplicitInitialFill = false;
++
+ 	// ------------------------------------------------------------------------------------------
+ 
+ 	// How much buffered time to keep for fixed ticking interpolated sims (client only).
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionTickState.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionTickState.h
+index dcafc70059d874ed95d81fb2f3316114cc2f11c7..93939c97efe578aec0a52793dce22d9ef81d3e5c 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionTickState.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionTickState.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ #include "NetworkPredictionBuffer.h"
++#include "NetworkPredictionInputControl.h"
+ 
+ namespace Chaos { class FRewindData; }
+ 
+@@ -44,6 +45,10 @@ struct FServiceTimeStep
+ // ---------------------------------------------------------------------------
+ struct FFixedTickState
+ {
++	/** Effective control policy for this world, never a process-global mutable block. */
++	UE::Net::FixedTickInputControl::FParams InputControl;
++	/** Send policy only: every SP payload carries its own input-presence bit for decoding. */
++	bool bSendInputToSimulatedProxies = true;
+ 	// FixedStepMS that simulations should use
+ 	int32 FixedStepMS = 33;
+ 
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h
+index c633dfe413f0fd8f1aeca9d90ea953fda2b7bbc5..ec11cdb3036b219da5d4661520f710de6487c1af 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h
+@@ -564,13 +564,17 @@ void UNetworkPredictionWorldManager::BindServerNetRecv_Fixed(FNetworkPredictionI
+ 	ServerRecvData.TraceID = ID.GetTraceID();
+ 
+ 	FFixedTickState* TickState = &this->FixedTickState;
+-	RepProxy->NetSerializeFunc = [DataStore, ServerRecvIdx, TickState](const FNetSerializeParams& P)
++	RepProxy->NetSerializeFunc = [DataStore, ServerRecvIdx, TickState, ID](const FNetSerializeParams& P)
+ 	{
+ 		npEnsure(P.Ar.IsLoading());
+ 		TServerRecvData_Fixed<ModelDef>& ServerRecvData = DataStore->ServerRecv.GetByIndexChecked(ServerRecvIdx);
+-		
++
++		// NP-012: the driver sanitizes reconstructed gap frames through the same SynthesizeInput policy as starvation.
++		TInstanceData<ModelDef>* InstanceData = DataStore->Instances.Find(ID);
++		typename ModelDef::Driver* Driver = InstanceData ? InstanceData->Info.Driver : nullptr;
++
+ 		UE_NP_TRACE_SIM(ServerRecvData.TraceID);
+-		TFixedTickReplicator_Server<ModelDef>::NetRecv(P, ServerRecvData, DataStore, TickState);
++		TFixedTickReplicator_Server<ModelDef>::NetRecv(P, ServerRecvData, DataStore, TickState, Driver);
+ 	};
+ }
+ 
+@@ -750,7 +754,7 @@ void UNetworkPredictionWorldManager::BindReplayNetSendRecv_Fixed(FNetworkPredict
+ 	InitClientRecvData<ModelDef>(ID, ClientRecvData, DataStore, NetRole);
+ 
+ 	FFixedTickState* TickState = &this->FixedTickState;
+-	RepProxy->NetSerializeFunc = [ID, DataStore, ClientRecvIdx, TickState](const FNetSerializeParams& P)
++	RepProxy->NetSerializeFunc = [ID, DataStore, ClientRecvIdx, TickState, NetRole](const FNetSerializeParams& P)
+ 	{
+ 		if (P.Ar.IsLoading()) // Receiving replay data
+ 		{
+@@ -763,7 +767,8 @@ void UNetworkPredictionWorldManager::BindReplayNetSendRecv_Fixed(FNetworkPredict
+ 		else // Sending replay data
+ 		{
+ 			UE_NP_TRACE_SIM(ID.GetTraceID());
+-			ReplicatorType::NetSend(P, ID, DataStore, TickState);
++			if (NetRole == ROLE_Authority) ReplicatorType::NetSend(P, ID, DataStore, TickState);
++			else ReplicatorType::NetSendClientReplay(P, ID, DataStore, TickState);
+ 		}
+ 	};
+ }
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceData.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceData.h
+index df2bd127f74280a5c5c2d7baccc87d1a3d1f236c..954c5a00c094ebb8897c828ed4e2474ad3967dbd 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceData.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceData.h
+@@ -99,7 +99,7 @@ struct TClientRecvData
+ 	using SyncType = typename StateTypes::SyncType;
+ 	using AuxType = typename StateTypes::AuxType;
+ 
+-	int32 ServerFrame; // Fixed tick || Independent AP only
++	int32 ServerFrame = INDEX_NONE; // Fixed tick || Independent AP only
+ 	int32 SimTimeMS; // Independent tick only
+ 
+ 	TConditionalState<InputType> InputCmd; // SP Only
+@@ -128,6 +128,11 @@ struct TServerRecvData_Fixed
+ 	
+ 	int32 TraceID = INDEX_NONE;
+ 
++	// NP-007 controller state (server side)
++	float FilteredBufferOffset = 0.f;
++	bool bHasFilteredBufferOffset = false;
++	int32 FirstRecvFrame = INDEX_NONE; // lowest client frame ever written to InputBuffer (explicit initial fill bound)
++
+ 	TServerRecvData_Fixed()
+ 		: InputBuffer(32) {} // fixme
+ };
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Input.inl b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Input.inl
+index 93b265c8506adae9936a0bb4046a4f65951b1774..0089fcd59e702d9978c65c516a665136c1e1c523 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Input.inl
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Input.inl
+@@ -4,6 +4,9 @@
+ #pragma once
+ 
+ #include "NetworkPredictionTrace.h"
++#include "NetworkPredictionLog.h"
++#include "NetworkPredictionInputControl.h"
++#include "NetworkPredictionDriver.h"
+ #include "Services/NetworkPredictionInstanceData.h"
+ 
+ // InputService's job is to write InputCmds to a subscribed instance's FrameBuffer[PendingFrame].InputCmd.
+@@ -13,7 +16,7 @@ class IInputService
+ public:
+ 
+ 	virtual ~IInputService() = default;
+-	virtual void ProduceInput(int32 DeltaTimeMS) = 0;
++	virtual void ProduceInput(int32 DeltaTimeMS, const UE::Net::FixedTickInputControl::FParams& ControlParams = {}) = 0;
+ };
+ 
+ // Calls ProduceInput on driver to get local input
+@@ -47,7 +50,7 @@ public:
+ 		InstanceMap.Remove((int32)ID);
+ 	}
+ 
+-	void ProduceInput(int32 DeltaTimeMS) final override
++	void ProduceInput(int32 DeltaTimeMS, const UE::Net::FixedTickInputControl::FParams& ControlParams = {}) final override
+ 	{
+ 		for (auto& MapIt : InstanceMap)
+ 		{
+@@ -65,7 +68,7 @@ public:
+ 	}
+ 
+ private:
+-	
++
+ 	struct FInstance
+ 	{
+ 		int32 TraceID;
+@@ -100,9 +103,9 @@ public:
+ 	{
+ 		TInstanceData<ModelDef>* InstanceData = DataStore->Instances.Find(ID);
+ 		npCheckSlow(InstanceData);
+-		
++
+ 		const int32 ServerRecvIdx = DataStore->ServerRecv.GetIndex(ID);
+-		InstanceMap.Add((int32)ID, FInstance{ID.GetTraceID(), InstanceData->Info.View, ServerRecvIdx});
++		InstanceMap.Add((int32)ID, FInstance{ID.GetTraceID(), InstanceData->Info.View, ServerRecvIdx, InstanceData->Info.Driver});
+ 	}
+ 
+ 	void UnregisterInstance(FNetworkPredictionID ID)
+@@ -110,7 +113,7 @@ public:
+ 		InstanceMap.Remove(ID);
+ 	}
+ 
+-	void ProduceInput(int32 DeltaTimeMS) final override
++	void ProduceInput(int32 DeltaTimeMS, const UE::Net::FixedTickInputControl::FParams& ControlParams = {}) final override
+ 	{
+ 		for (auto& MapIt : InstanceMap)
+ 		{
+@@ -119,7 +122,7 @@ public:
+ 			npCheckSlow(Remote.View);
+ 			npCheckSlow(Remote.View->PendingInputCmd);
+ 			npCheckSlow(Remote.View->PendingFrame >= 0);
+-			
++
+ 			UE_NP_TRACE_PRODUCE_INPUT(Remote.TraceID);
+ 			UE_NP_TRACE_PUSH_INPUT_FRAME(Remote.View->PendingFrame);
+ 
+@@ -130,13 +133,39 @@ public:
+ 				continue;
+ 			}
+ 
+-			const int32 NumBufferedInputCmds = ServerRecvData.LastRecvFrame - ServerRecvData.LastConsumedFrame;
++			// NP-007 explicit initial fill: a fresh instance (join, spawn, possession) starts consuming TargetBufferedFrames behind the
++			// last received frame. Stock behaviour leaves LastConsumedFrame at -1 until the ring buffer overflows, which then consumes
++			// from 31 frames behind and relies on the sustained-excess trim (hold frames later) to reach the target: two client rebases
++			// and up to 250 ms of extra input delay on every respawn (measured 2026-09-17, PIE, 125 Hz).
++			if (ControlParams.bExplicitInitialFill && ServerRecvData.LastConsumedFrame == INDEX_NONE)
++			{
++				const int32 NewConsumed = UE::Net::FixedTickInputControl::InitialFillConsumedFrame(ServerRecvData.FirstRecvFrame, ServerRecvData.LastRecvFrame, ControlParams.TargetBufferedFrames);
++				if (NewConsumed != INDEX_NONE)
++				{
++					ServerRecvData.LastConsumedFrame = NewConsumed;
++					Remote.BaselineHoldCount = 0;
++				}
++			}
++
++			int32 NumBufferedInputCmds = ServerRecvData.LastRecvFrame - ServerRecvData.LastConsumedFrame;
+ 
+ 			// Check overflow
+ 			if (NumBufferedInputCmds >= ServerRecvData.InputBuffer.Capacity())
+ 			{
+ 				UE_NP_TRACE_SYSTEM_FAULTF("[Remote.Input] overflow %d %d -> %d", ServerRecvData.LastRecvFrame, ServerRecvData.LastConsumedFrame, ServerRecvData.LastRecvFrame - ServerRecvData.LastConsumedFrame);
+ 				ServerRecvData.LastConsumedFrame = ServerRecvData.LastRecvFrame - ServerRecvData.InputBuffer.Capacity() + 1;
++				NumBufferedInputCmds = ServerRecvData.LastRecvFrame - ServerRecvData.LastConsumedFrame;
++			}
++
++			// NP-007 lifecycle baseline transition: a buffer that has stayed far above target (spawn, possession, a server hitch)
++			// is skipped forward to the target in one step instead of being drained by dilation over many seconds.
++			if (UE::Net::FixedTickInputControl::ShouldBaselineSkip(NumBufferedInputCmds, Remote.BaselineHoldCount, ControlParams))
++			{
++				const int32 NewConsumed = ServerRecvData.LastRecvFrame - FMath::Max(1, ControlParams.TargetBufferedFrames);
++				ServerRecvData.LastConsumedFrame = NewConsumed;
++				NumBufferedInputCmds = ServerRecvData.LastRecvFrame - ServerRecvData.LastConsumedFrame;
++				Remote.BaselineHoldCount = 0;
++				Remote.bFault = false;
+ 			}
+ 
+ 			// Check fault - we are waiting for Cmds to reach FaultLimit before continuing
+@@ -153,41 +182,59 @@ public:
+ 				UE_NP_TRACE_SYSTEM_FAULTF("[Remote.Input] Recovered from Fault. FaultLimit now: %d", Remote.FaultLimit);
+ 				Remote.bFault = false;
+ 			}
+-			else if (NumBufferedInputCmds == 0)
++			else if (NumBufferedInputCmds <= 0)
+ 			{
+-				// No Cmds to process, enter fault state. Increment FaultLimit each time this happens.
+-				// Note: time dilation will gradually bring any excessive input buffering back down as net latency improves. When dilation is enabled, the FaultLimit project setting can be kept to 1 safely.
+-				Remote.bFault = true;
+-				Remote.FaultLimit = FMath::Min(Remote.FaultLimit + 1, FMath::Min(MaxFaultLimit, ServerRecvData.InputBuffer.Capacity()));
+-				
+-				UE_NP_TRACE_SYSTEM_FAULTF("[Remote.Input] New Fault. No cmds to process. New FaultLimit=%d", Remote.FaultLimit);
++				if (!UE::Net::FixedTickInputControl::CanSynthesize(ServerRecvData.LastConsumedFrame, ServerRecvData.LastRecvFrame, ControlParams))
++				{
++					// No Cmds to process, enter fault state. Increment FaultLimit each time this happens (unless escalation is disabled, NP-007).
++					// Note: time dilation will gradually bring any excessive input buffering back down as net latency improves. When dilation is enabled, the FaultLimit project setting can be kept to 1 safely.
++					Remote.bFault = true;
++					if (ControlParams.bFaultLimitEscalation)
++					{
++						Remote.FaultLimit = FMath::Min(Remote.FaultLimit + 1, FMath::Min(MaxFaultLimit, ServerRecvData.InputBuffer.Capacity()));
++					}
++
++					UE_NP_TRACE_SYSTEM_FAULTF("[Remote.Input] New Fault. No cmds to process. New FaultLimit=%d", Remote.FaultLimit);
++					UE_NP_TRACE_BUFFERED_INPUT(0, true);
++					continue;
++				}
++
++				// NP-007: synthesize the missing frame from the previous command and keep consuming, so the client's offset does not move.
++				// A real command for this frame that arrives later is dropped by NetRecv (Frame <= LastConsumedFrame). Drivers clear edge actions.
++				const int32 SynthesizedFrame = ServerRecvData.LastConsumedFrame + 1;
++				ServerRecvData.InputBuffer[SynthesizedFrame] = ServerRecvData.InputBuffer[ServerRecvData.LastConsumedFrame];
++				FNetworkPredictionDriver<ModelDef>::SynthesizeInput(Remote.Driver, ServerRecvData.InputBuffer[SynthesizedFrame].Get());
+ 				UE_NP_TRACE_BUFFERED_INPUT(0, true);
+-				continue;
+ 			}
+ 
++
+ 			// Consume next InputCmd
+ 			ServerRecvData.InputBuffer[++ServerRecvData.LastConsumedFrame].CopyTo((InputType*)Remote.View->PendingInputCmd);
+ 
++
+ 			UE_NP_TRACE_BUFFERED_INPUT(NumBufferedInputCmds, false);
+ 			UE_NP_TRACE_USER_STATE_INPUT(ModelDef, (InputType*)Remote.View->PendingInputCmd);
+ 		}
+ 	}
+ 
+ private:
+-	
++
+ 	struct FInstance
+ 	{
+ 		int32 TraceID;
+ 		FNetworkPredictionStateView* View;
+ 
+ 		int32 ServerRecvIdx;  // idx into DataStore->ServerRecv::GetByIndexChecked
++		DriverType* Driver = nullptr; // NP-007: optional SynthesizeInput hook
+ 		int32 FaultLimit = 2; // InputBuffer must have >= this number of unprocessed commands before resuming consumption
+ 		bool bFault=true;	  // Recently starved on input buffer, wait until we reach FaultLimit before consuming input again. (Note you start out in fault to let the buffer fill up)
++
++		int32 BaselineHoldCount = 0;
+ 	};
+ 
+ 	TSortedMap<int32, FInstance> InstanceMap;
+ 	TModelDataStore<ModelDef>* DataStore;
+-	
++
+ 	inline static int32 MaxFaultLimit = 6;
+ };
+ 

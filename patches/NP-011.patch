@@ -1,0 +1,55 @@
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp
+index f1223b77e1b90761637bba74153358a1bb7b616d..e895ab67c2236b9d04050bc3904488c2a344e02d 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp
+@@ -258,6 +258,19 @@ void UNetworkPredictionWorldManager::SyncNetworkPredictionSettings(const UNetwor
+ //
+ // -----------------------------------------------------------------------------------------------
+ 
++bool UNetworkPredictionWorldManager::SetFixedTickFrameRateOverride(float FrameRate)
++{
++	if (!FMath::IsFinite(FrameRate) || FrameRate < 0.f || FrameRate > 1000.f) return false;
++	FixedTickFrameRateOverride = FrameRate;
++	return true;
++}
++
++float UNetworkPredictionWorldManager::GetEffectiveFixedTickFrameRate() const
++{
++	if (GEngine && GEngine->bUseFixedFrameRate) return GEngine->FixedFrameRate;
++	return FixedTickFrameRateOverride > 0.f ? FixedTickFrameRateOverride : static_cast<float>(Settings.FixedTickFrameRate);
++}
++
+ void UNetworkPredictionWorldManager::OnWorldPreTick(UWorld* InWorld, ELevelTick InLevelTick, float InDeltaSeconds)
+ {
+ 	if (InWorld != GetWorld())
+@@ -269,7 +282,7 @@ void UNetworkPredictionWorldManager::OnWorldPreTick(UWorld* InWorld, ELevelTick
+ 	UE_NP_TRACE_WORLD_FRAME_START(InWorld->GetGameInstance(), InDeltaSeconds);
+ 
+ 	// Defer to the engine ticking rate, if fixed. Otherwise use NPP's setting.
+-	const float FixedTickFrameRate = (GEngine && GEngine->bUseFixedFrameRate) ? GEngine->FixedFrameRate : Settings.FixedTickFrameRate;
++	const float FixedTickFrameRate = GetEffectiveFixedTickFrameRate();
+ 
+ 	OnWorldPreTick_Internal(InDeltaSeconds, FixedTickFrameRate);
+ 
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h
+index a9aa815263d3b0bd059eb656b9f2f9556a5d5027..55fc4dac96d01f295de1f2c2cd361e505c7764b9 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h
+@@ -109,6 +109,9 @@ public:
+ 	/** The settings this world copied from UNetworkPredictionSettingsObject when it started. */
+ 	UFUNCTION(meta = (PythonCallable), Category = "Network Prediction")
+ 	FNetworkPredictionSettings GetLatchedSettings() const { return Settings; }
++	/** World-owned rate override. Zero restores the project default for this world only. */
++	UE_API bool SetFixedTickFrameRateOverride(float FrameRate);
++	UE_API float GetEffectiveFixedTickFrameRate() const;
+ 
+ 	const FFixedTickState& GetFixedTickState() const { return FixedTickState; }
+ 	const FVariableTickState& GetVariableTickState() const { return VariableTickState; }
+@@ -152,6 +155,7 @@ public:
+ private:
+ 
+ 	FNetworkPredictionSettings Settings;
++	float FixedTickFrameRateOverride = 0.f;
+ 
+ 	FFixedTickState FixedTickState;
+ 	FVariableTickState VariableTickState;

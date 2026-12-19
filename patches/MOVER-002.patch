@@ -1,0 +1,252 @@
+diff --git a/Engine/Plugins/Experimental/Mover/Source/Mover/Private/MoverDataModelTypes.cpp b/Engine/Plugins/Experimental/Mover/Source/Mover/Private/MoverDataModelTypes.cpp
+index 8d7b6d67711f284a62b6461d9d6c1fb2b20349c9..b8d676708d74442e0ea37be504c5a439fe24fe0b 100644
+--- a/Engine/Plugins/Experimental/Mover/Source/Mover/Private/MoverDataModelTypes.cpp
++++ b/Engine/Plugins/Experimental/Mover/Source/Mover/Private/MoverDataModelTypes.cpp
+@@ -227,6 +227,10 @@ bool FMoverDefaultSyncState::NetSerialize(FArchive& Ar, UPackageMap* Map, bool&
+ 	{
+ 		MovementBase = nullptr;
+ 		MovementBaseBoneName = NAME_None;
++		// MOVER-002: an unbased state carries an identity capture (as UpdateCurrentMovementBase leaves it), never the previous
++		// base's transform from the receiving buffer.
++		MovementBasePos = FVector::ZeroVector;
++		MovementBaseQuat = FQuat::Identity;
+ 	}
+ 
+ 	bOutSuccess = true;
+@@ -286,9 +290,21 @@ void FMoverDefaultSyncState::Interpolate(const FMoverDataStructBase& From, const
+ 	const FMoverDefaultSyncState* FromState = static_cast<const FMoverDefaultSyncState*>(&From);
+ 	const FMoverDefaultSyncState* ToState = static_cast<const FMoverDefaultSyncState*>(&To);
+ 
++	// MOVER-002: a state is based if it was recorded on a base, including one destroyed since (its weak pointer is set but no longer
++	// resolves), and its world values come from the base transform captured with it. Deciding on IsValid() left no branch for a
++	// destroyed base (the From values below were interpolated uninitialized) and read its base-relative values as world values.
++	// While every base exists this is the stock arithmetic.
++	const auto IsRecordedOnBase = [](const FMoverDefaultSyncState& State) { return !State.MovementBase.IsExplicitlyNull(); };
++	const auto WorldLocation = [&IsRecordedOnBase](const FMoverDefaultSyncState& State)
++		{ return IsRecordedOnBase(State) ? FTransform(State.MovementBaseQuat, State.MovementBasePos).TransformPositionNoScale(State.Location) : State.Location; };
++	const auto WorldDirection = [&IsRecordedOnBase](const FMoverDefaultSyncState& State, const FVector& Direction)
++		{ return IsRecordedOnBase(State) ? State.MovementBaseQuat.RotateVector(Direction) : Direction; };
++	const auto WorldOrientation = [&IsRecordedOnBase](const FMoverDefaultSyncState& State)
++		{ return IsRecordedOnBase(State) ? (State.MovementBaseQuat * FQuat(State.Orientation)).Rotator() : State.Orientation; };
++
+ 	// TODO: investigate replacing this threshold with a flag indicating that the state (or parts thereof) isn't intended to be interpolated
+ 	static constexpr float TeleportThreshold = 500.f * 500.f;
+-	if (FVector::DistSquared(FromState->GetLocation_WorldSpace(), ToState->GetLocation_WorldSpace()) > TeleportThreshold)
++	if (FVector::DistSquared(WorldLocation(*FromState), WorldLocation(*ToState)) > TeleportThreshold)
+ 	{
+ 		*this = *ToState;
+ 	}
+@@ -301,14 +317,15 @@ void FMoverDefaultSyncState::Interpolate(const FMoverDataStructBase& From, const
+ 		MovementBasePos      = ToState->MovementBasePos;
+ 		MovementBaseQuat     = ToState->MovementBaseQuat;
+ 
+-		FVector FromLocation_ToSpace, FromIntent_ToSpace, FromVelocity_ToSpace, FromAngularVelocity_ToSpace;
+-		FRotator FromOrientation_ToSpace;
++		FVector FromLocation_ToSpace = FVector::ZeroVector, FromIntent_ToSpace = FVector::ZeroVector, FromVelocity_ToSpace = FVector::ZeroVector,
++			FromAngularVelocity_ToSpace = FVector::ZeroVector;
++		FRotator FromOrientation_ToSpace = FRotator::ZeroRotator;
++
+ 
+-	
+ 		// Bases match (or not using based movement at all)
+ 		if (FromState->MovementBase.HasSameIndexAndSerialNumber(ToState->MovementBase) && FromState->MovementBaseBoneName == ToState->MovementBaseBoneName)
+ 		{
+-			if (FromState->MovementBase.IsValid())
++			if (IsRecordedOnBase(*FromState))
+ 			{
+ 				MovementBasePos = FMath::Lerp(FromState->MovementBasePos, ToState->MovementBasePos, Pct);
+ 				MovementBaseQuat = FQuat::Slerp(FromState->MovementBaseQuat, ToState->MovementBaseQuat, Pct);
+@@ -320,21 +337,21 @@ void FMoverDefaultSyncState::Interpolate(const FMoverDataStructBase& From, const
+ 			FromAngularVelocity_ToSpace    = FromState->AngularVelocityDegrees;
+ 			FromOrientation_ToSpace = FromState->Orientation;
+ 		}
+-		else if (ToState->MovementBase.IsValid())	// if moving onto a different base, regardless of coming from a prior base or not
++		else if (IsRecordedOnBase(*ToState))	// if moving onto a different base, regardless of coming from a prior base or not
+ 		{
+-			UBasedMovementUtils::TransformLocationToLocal(ToState->MovementBasePos, ToState->MovementBaseQuat, FromState->GetLocation_WorldSpace(), OUT FromLocation_ToSpace);
+-			UBasedMovementUtils::TransformDirectionToLocal(ToState->MovementBaseQuat, FromState->GetIntent_WorldSpace(), OUT FromIntent_ToSpace);
+-			UBasedMovementUtils::TransformDirectionToLocal(ToState->MovementBaseQuat, FromState->GetVelocity_WorldSpace(), OUT FromVelocity_ToSpace);
+-			UBasedMovementUtils::TransformDirectionToLocal(ToState->MovementBaseQuat, FromState->GetAngularVelocityDegrees_WorldSpace(), OUT FromAngularVelocity_ToSpace);
+-			UBasedMovementUtils::TransformRotatorToLocal(ToState->MovementBaseQuat, FromState->GetOrientation_WorldSpace(), OUT FromOrientation_ToSpace);
++			UBasedMovementUtils::TransformLocationToLocal(ToState->MovementBasePos, ToState->MovementBaseQuat, WorldLocation(*FromState), OUT FromLocation_ToSpace);
++			UBasedMovementUtils::TransformDirectionToLocal(ToState->MovementBaseQuat, WorldDirection(*FromState, FromState->MoveDirectionIntent), OUT FromIntent_ToSpace);
++			UBasedMovementUtils::TransformDirectionToLocal(ToState->MovementBaseQuat, WorldDirection(*FromState, FromState->Velocity), OUT FromVelocity_ToSpace);
++			UBasedMovementUtils::TransformDirectionToLocal(ToState->MovementBaseQuat, WorldDirection(*FromState, FromState->AngularVelocityDegrees), OUT FromAngularVelocity_ToSpace);
++			UBasedMovementUtils::TransformRotatorToLocal(ToState->MovementBaseQuat, WorldOrientation(*FromState), OUT FromOrientation_ToSpace);
+ 		}
+-		else if (FromState->MovementBase.IsValid())	// if leaving a base
++		else	// leaving a base: the identities differ and only the From state was recorded on one
+ 		{
+-			FromLocation_ToSpace	= FromState->GetLocation_WorldSpace();
+-			FromIntent_ToSpace		= FromState->GetIntent_WorldSpace();
+-			FromVelocity_ToSpace	= FromState->GetVelocity_WorldSpace();
+-			FromAngularVelocity_ToSpace	= FromState->GetAngularVelocityDegrees_WorldSpace();
+-			FromOrientation_ToSpace = FromState->GetOrientation_WorldSpace();
++			FromLocation_ToSpace	= WorldLocation(*FromState);
++			FromIntent_ToSpace		= WorldDirection(*FromState, FromState->MoveDirectionIntent);
++			FromVelocity_ToSpace	= WorldDirection(*FromState, FromState->Velocity);
++			FromAngularVelocity_ToSpace	= WorldDirection(*FromState, FromState->AngularVelocityDegrees);
++			FromOrientation_ToSpace = WorldOrientation(*FromState);
+ 		}
+ 
+ 		Location			= FMath::Lerp(FromLocation_ToSpace,		ToState->Location, Pct);
+@@ -344,6 +361,21 @@ void FMoverDefaultSyncState::Interpolate(const FMoverDataStructBase& From, const
+ 		Orientation			= FMath::Lerp(FromOrientation_ToSpace,	ToState->Orientation, Pct);
+ 
+ 	}
++
++	if (IsRecordedOnBase(*this) && !MovementBase.IsValid())
++	{
++		// Consumers use world-space getters once there is no live base. Normalize the
++		// result after interpolation so moving-base capture interpolation is preserved.
++		Location = WorldLocation(*this);
++		MoveDirectionIntent = WorldDirection(*this, MoveDirectionIntent);
++		Velocity = WorldDirection(*this, Velocity);
++		AngularVelocityDegrees = WorldDirection(*this, AngularVelocityDegrees);
++		Orientation = WorldOrientation(*this);
++		MovementBase = nullptr;
++		MovementBaseBoneName = NAME_None;
++		MovementBasePos = FVector::ZeroVector;
++		MovementBaseQuat = FQuat::Identity;
++	}
+ }
+ 
+ void FMoverDefaultSyncState::SetTransforms_WorldSpace(FVector WorldLocation, FRotator WorldOrient, FVector WorldVelocity, UPrimitiveComponent* Base,
+diff --git a/Engine/Plugins/Experimental/Mover/Source/Mover/Private/Tests/MoverCapturedBaseTests.cpp b/Engine/Plugins/Experimental/Mover/Source/Mover/Private/Tests/MoverCapturedBaseTests.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..08da099c3b144250c19c6568fdc2e400d3f39f40
+--- /dev/null
++++ b/Engine/Plugins/Experimental/Mover/Source/Mover/Private/Tests/MoverCapturedBaseTests.cpp
+@@ -0,0 +1,132 @@
++// Copyright Epic Games, Inc. All Rights Reserved.
++
++#if WITH_DEV_AUTOMATION_TESTS
++
++#include "Misc/AutomationTest.h"
++#include "Components/BoxComponent.h"
++#include "MoverDataModelTypes.h"
++#include "Serialization/BitReader.h"
++#include "Serialization/BitWriter.h"
++#include "UObject/UObjectGlobals.h"
++
++namespace UE::Mover::Private
++{
++struct FCapturedBaseTestState : FMoverDefaultSyncState
++{
++	void SetCapturedBoneName(FName BoneName) { MovementBaseBoneName = BoneName; }
++};
++
++static FCapturedBaseTestState MakeCapturedState(UPrimitiveComponent* Base, const FVector& Location)
++{
++	FCapturedBaseTestState State;
++	State.SetTransforms_WorldSpace(Location, FRotator(0, 30, 0), FVector(100, 20, 0), FVector(0, 0, 10), Base);
++	State.MoveDirectionIntent = FVector::ForwardVector;
++	return State;
++}
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMoverCapturedBaseInterpolationTest,
++	"Mover.SyncState.CapturedBaseInterpolation",
++	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++
++bool FMoverCapturedBaseInterpolationTest::RunTest(const FString& Parameters)
++{
++	using namespace UE::Mover::Private;
++	UBoxComponent* BaseA = NewObject<UBoxComponent>();
++	UBoxComponent* BaseB = NewObject<UBoxComponent>();
++	BaseA->SetWorldLocationAndRotation(FVector(40, 30, 0), FRotator(0, 90, 0));
++	BaseB->SetWorldLocationAndRotation(FVector(100, -10, 0), FRotator(0, -30, 0));
++	const auto OnA = MakeCapturedState(BaseA, FVector(60, 40, 90));
++	const auto OnB = MakeCapturedState(BaseB, FVector(120, 40, 90));
++	const auto Unbased = MakeCapturedState(nullptr, FVector(110, 50, 90));
++	const auto FarAway = MakeCapturedState(nullptr, FVector(900, 50, 90));
++	BaseA->SetWorldLocationAndRotation(FVector(48, 35, 0), FRotator(0, 110, 0));
++	const auto LaterOnA = MakeCapturedState(BaseA, FVector(80, 45, 95));
++	auto OtherBone = LaterOnA;
++	// Exercise differing recorded bone identities without a skeletal mesh asset.
++	OtherBone.SetCapturedBoneName(TEXT("OtherBone"));
++
++	struct FCase
++	{
++		const TCHAR* Name;
++		FMoverDefaultSyncState From;
++		FMoverDefaultSyncState To;
++		FTransform ExpectedTransform[3];
++		FVector ExpectedVelocity[3];
++		FVector ExpectedAngularVelocity[3];
++		FVector ExpectedIntent[3];
++	};
++	FCase Cases[] = {
++		{ TEXT("same base"), OnA, LaterOnA },
++		{ TEXT("leaving base"), OnA, Unbased },
++		{ TEXT("entering base"), Unbased, OnB },
++		{ TEXT("changing base"), OnA, OnB },
++		{ TEXT("changing bone"), OnA, OtherBone },
++		{ TEXT("unbased"), Unbased, Unbased },
++		{ TEXT("teleport"), OnA, FarAway },
++	};
++	const float Fractions[] = { 0.f, 0.5f, 1.f };
++	for (FCase& Case : Cases)
++	{
++		for (int32 Index = 0; Index < UE_ARRAY_COUNT(Fractions); ++Index)
++		{
++			FMoverDefaultSyncState Expected;
++			Expected.Interpolate(Case.From, Case.To, Fractions[Index]);
++			Case.ExpectedTransform[Index] = Expected.GetTransform_WorldSpace();
++			Case.ExpectedVelocity[Index] = Expected.GetVelocity_WorldSpace();
++			Case.ExpectedAngularVelocity[Index] = Expected.GetAngularVelocityDegrees_WorldSpace();
++			Case.ExpectedIntent[Index] = Expected.GetIntent_WorldSpace();
++		}
++	}
++
++	// A captured state must retain its meaning after its weak base reference expires.
++	BaseA->MarkAsGarbage();
++	BaseB->MarkAsGarbage();
++	TestNull(TEXT("First base reference expired"), OnA.GetMovementBase());
++	TestNull(TEXT("Second base reference expired"), OnB.GetMovementBase());
++	for (const FCase& Case : Cases)
++	{
++		for (int32 Index = 0; Index < UE_ARRAY_COUNT(Fractions); ++Index)
++		{
++			FMoverDefaultSyncState Actual;
++			Actual.Interpolate(Case.From, Case.To, Fractions[Index]);
++			TestTrue(FString::Printf(TEXT("%s at %.1f preserves world transform"), Case.Name, Fractions[Index]), Actual.GetTransform_WorldSpace().Equals(Case.ExpectedTransform[Index]));
++			TestTrue(TEXT("World velocity is preserved"), Actual.GetVelocity_WorldSpace().Equals(Case.ExpectedVelocity[Index]));
++			TestTrue(TEXT("World angular velocity is preserved"), Actual.GetAngularVelocityDegrees_WorldSpace().Equals(Case.ExpectedAngularVelocity[Index]));
++			TestTrue(TEXT("World intent is preserved"), Actual.GetIntent_WorldSpace().Equals(Case.ExpectedIntent[Index]));
++			TestNull(TEXT("Expired base is not retained on the output"), Actual.GetMovementBase());
++			TestTrue(TEXT("Unbased output has an identity capture"), Actual.GetCapturedMovementBasePos().IsNearlyZero() && Actual.GetCapturedMovementBaseQuat().Equals(FQuat::Identity));
++		}
++	}
++	return true;
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMoverUnbasedCaptureSerializationTest,
++	"Mover.SyncState.UnbasedCaptureSerialization",
++	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++
++bool FMoverUnbasedCaptureSerializationTest::RunTest(const FString& Parameters)
++{
++	using namespace UE::Mover::Private;
++	UBoxComponent* Base = NewObject<UBoxComponent>();
++	Base->SetWorldLocationAndRotation(FVector(40, 30, 0), FRotator(0, 90, 0));
++	auto Reused = MakeCapturedState(Base, FVector(60, 40, 90));
++	FMoverDefaultSyncState Unbased;
++	FBitWriter Writer(1024, true);
++	bool bSuccess = false;
++	Unbased.NetSerialize(Writer, nullptr, bSuccess);
++	if (!TestTrue(TEXT("Unbased state serializes"), bSuccess && !Writer.IsError()))
++	{
++		return false;
++	}
++	FBitReader Reader(Writer.GetData(), Writer.GetNumBits());
++	Reused.NetSerialize(Reader, nullptr, bSuccess);
++	TestTrue(TEXT("Unbased state deserializes"), bSuccess && !Reader.IsError());
++	TestNull(TEXT("Base is cleared"), Reused.GetMovementBase());
++	TestEqual(TEXT("Captured translation resets"), Reused.GetCapturedMovementBasePos(), FVector::ZeroVector);
++	TestTrue(TEXT("Captured rotation resets"), Reused.GetCapturedMovementBaseQuat().Equals(FQuat::Identity));
++	Base->MarkAsGarbage();
++	return true;
++}
++
++#endif

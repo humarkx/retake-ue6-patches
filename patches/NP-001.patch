@@ -1,0 +1,207 @@
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionPresentationStorageTests.cpp b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionPresentationStorageTests.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f789dd6d5ef9e6a1c2478ee1d9ce4cd0c009b932
+--- /dev/null
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionPresentationStorageTests.cpp
+@@ -0,0 +1,113 @@
++// Copyright Epic Games, Inc. All Rights Reserved.
++
++#if WITH_DEV_AUTOMATION_TESTS
++
++#include "Misc/AutomationTest.h"
++#include "Components/ActorComponent.h"
++#include "NetworkPredictionDriver.h"
++#include "NetworkPredictionStateView.h"
++#include "Services/NetworkPredictionService_Interpolate.inl"
++
++namespace UE::Net::Private
++{
++struct FPresentationStorageTestState
++{
++	float Value = 0.f;
++	void Interpolate(const FPresentationStorageTestState* From, const FPresentationStorageTestState* To, float Pct)
++	{
++		Value = FMath::Lerp(From->Value, To->Value, Pct);
++	}
++	void ToString(FAnsiStringBuilderBase& Out) const { Out.Appendf("Value: %f", Value); }
++};
++
++struct FPresentationStorageTestModel : FNetworkPredictionModelDef
++{
++	static constexpr FModelDefId ID = 1;
++	using StateTypes = TNetworkPredictionStateTypes<void, FPresentationStorageTestState, FPresentationStorageTestState>;
++	using Driver = UActorComponent;
++	static const TCHAR* GetName() { return TEXT("PresentationStorageTest"); }
++};
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionPresentationStorageTest,
++	"NetworkPrediction.Interpolation.PresentationStorage",
++	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++
++bool FNetworkPredictionPresentationStorageTest::RunTest(const FString& Parameters)
++{
++	using namespace UE::Net::Private;
++	auto CheckService = [this]<typename ServiceType, bool bFixedTick>()
++	{
++		TModelDataStore<FPresentationStorageTestModel> Store;
++		ServiceType Service(&Store);
++		TArray<FNetworkPredictionStateView> Views;
++		Views.SetNum(256);
++		auto CheckViews = [&]()
++		{
++			for (auto& Instance : Service.Instances)
++			{
++				const auto* View = Store.Instances.GetByIndexChecked(Instance.InstanceIdx).Info.View;
++				Instance.SyncState.Get()->Value = float(Instance.InstanceIdx);
++				Instance.AuxState.Get()->Value = float(Instance.InstanceIdx + 1);
++				if (TestTrue(TEXT("Sync view refers to current owned storage"), View->PresentationSyncState == Instance.SyncState.Get()))
++				{
++					TestEqual(TEXT("Sync value is current"), static_cast<FPresentationStorageTestState*>(View->PresentationSyncState)->Value, float(Instance.InstanceIdx));
++				}
++				else
++				{
++					return false;
++				}
++				if (TestTrue(TEXT("Aux view refers to current owned storage"), View->PresentationAuxState == Instance.AuxState.Get()))
++				{
++					TestEqual(TEXT("Aux value is current"), static_cast<FPresentationStorageTestState*>(View->PresentationAuxState)->Value, float(Instance.InstanceIdx + 1));
++				}
++				else
++				{
++					return false;
++				}
++			}
++			return true;
++		};
++		bool bObservedRelocation = false;
++		for (int32 Index = 0; Index < Views.Num(); ++Index)
++		{
++			const void* PreviousStorage = Index ? Service.Instances[0].SyncState.Get() : nullptr;
++			const FNetworkPredictionID ID(Index + 1);
++			Store.Instances.FindOrAdd(ID).Info.View = &Views[Index];
++			Store.Frames.FindOrAdd(ID);
++			auto& Recv = Store.ClientRecv.FindOrAdd(ID);
++			Recv.InstanceIdx = Store.Instances.GetIndexChecked(ID);
++			Recv.FramesIdx = Store.Frames.GetIndexChecked(ID);
++			Service.RegisterInstance(ID);
++			bObservedRelocation |= PreviousStorage && PreviousStorage != Service.Instances[0].SyncState.Get();
++			if (!CheckViews())
++			{
++				return;
++			}
++		}
++		TestTrue(TEXT("Growth exercised storage relocation"), bObservedRelocation);
++		for (int32 Index = 0; Index < Views.Num(); Index += 2)
++		{
++			const FNetworkPredictionID ID(Index + 1);
++			auto& Instance = Service.Instances[Store.ClientRecv.GetIndexChecked(ID)];
++			if constexpr (bFixedTick)
++			{
++				// This storage fixture does not exercise the actor visibility callback.
++				Instance.bTwoValidFrames = true;
++			}
++			Service.UnregisterInstance(ID);
++			TestNull(TEXT("Removed sync view is cleared"), Views[Index].PresentationSyncState);
++			TestNull(TEXT("Removed aux view is cleared"), Views[Index].PresentationAuxState);
++			Service.RegisterInstance(ID);
++			if (!CheckViews())
++			{
++				return;
++			}
++		}
++	};
++	CheckService.template operator()<TFixedInterpolateService<FPresentationStorageTestModel>, true>();
++	CheckService.template operator()<TIndependentInterpolateService<FPresentationStorageTestModel>, false>();
++	return true;
++}
++
++#endif
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Interpolate.inl b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Interpolate.inl
+index c2b3ae5e526d7411141875985d0b186f52d70622..fc908b055d760f092bb29d469f6e7065200c0e7c 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Interpolate.inl
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Interpolate.inl
+@@ -82,12 +82,20 @@ public:
+ 		TInstanceData<ModelDef>& InstanceData = DataStore->Instances.GetByIndexChecked(InstanceDataIdx);
+ 		
+ 		
++		const SIZE_T PreviousSize = Instances.GetAllocatedSize();
+ 		FSparseArrayAllocationInfo AllocInfo = Instances.InsertUninitialized(ClientRecvIdx);
+ 		new (AllocInfo.Pointer) FInstance(ID.GetTraceID(), InstanceDataIdx, DataStore->Frames.GetIndexChecked(ID));
+ 
+-		// Point the PresentationView to our managed state. Note this only has to be done once
+-		FInstance* InternalInstance = (FInstance*)AllocInfo.Pointer;
+-		InstanceData.Info.View->UpdatePresentationView(InternalInstance->SyncState, InternalInstance->AuxState);
++		// Growing the sparse array can relocate inline states and invalidate existing views.
++		if (PreviousSize != Instances.GetAllocatedSize())
++		{
++			UpdateAllInstancePresentationViews();
++		}
++		else
++		{
++			FInstance* InternalInstance = (FInstance*)AllocInfo.Pointer;
++			InstanceData.Info.View->UpdatePresentationView(InternalInstance->SyncState, InternalInstance->AuxState);
++		}
+ 	}
+ 
+ 	void UnregisterInstance(FNetworkPredictionID ID)
+@@ -276,6 +284,17 @@ public:
+ 
+ private:
+ 
++	friend class FNetworkPredictionPresentationStorageTest;
++
++	void UpdateAllInstancePresentationViews()
++	{
++		for (auto& Instance : Instances)
++		{
++			TInstanceData<ModelDef>& InstanceData = DataStore->Instances.GetByIndexChecked(Instance.InstanceIdx);
++			InstanceData.Info.View->UpdatePresentationView(Instance.SyncState, Instance.AuxState);
++		}
++	}
++
+ 	struct FInstance
+ 	{
+ 		FInstance(int32 InTraceID, int32 InInstanceIdx, int32 InFramesIdx)
+@@ -378,13 +397,21 @@ public:
+ 
+ 		const int32 InstanceDataIdx = DataStore->ClientRecv.GetByIndexChecked(ClientRecvIdx).InstanceIdx;
+ 
++		const SIZE_T PreviousSize = Instances.GetAllocatedSize();
+ 		FSparseArrayAllocationInfo AllocInfo = Instances.InsertUninitialized(ClientRecvIdx);
+ 		new (AllocInfo.Pointer) FInstance(ID.GetTraceID(), InstanceDataIdx);
+ 
+ 		TInstanceData<ModelDef>& InstanceData = DataStore->Instances.GetByIndexChecked(InstanceDataIdx);
+ 		FInstance* InternalInstance = (FInstance*)AllocInfo.Pointer;
+ 
+-		InstanceData.Info.View->UpdatePresentationView(InternalInstance->SyncState, InternalInstance->AuxState);
++		if (PreviousSize != Instances.GetAllocatedSize())
++		{
++			UpdateAllInstancePresentationViews();
++		}
++		else
++		{
++			InstanceData.Info.View->UpdatePresentationView(InternalInstance->SyncState, InternalInstance->AuxState);
++		}
+ 	}
+ 
+ 	void UnregisterInstance(FNetworkPredictionID ID)
+@@ -559,7 +586,17 @@ public:
+ 	}
+ 
+ private:
+-	
++	friend class FNetworkPredictionPresentationStorageTest;
++
++	void UpdateAllInstancePresentationViews()
++	{
++		for (auto& Instance : Instances)
++		{
++			TInstanceData<ModelDef>& InstanceData = DataStore->Instances.GetByIndexChecked(Instance.InstanceIdx);
++			InstanceData.Info.View->UpdatePresentationView(Instance.SyncState, Instance.AuxState);
++		}
++	}
++
+ 	struct FInstance
+ 	{
+ 		FInstance(int32 InTraceID, int32 InInstanceIdx)

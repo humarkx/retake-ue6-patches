@@ -1,0 +1,747 @@
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp
+index dd765ceeac3ab96298ec2830ce172eb4c9ed74ae..f1223b77e1b90761637bba74153358a1bb7b616d 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/NetworkPredictionWorldManager.cpp
+@@ -11,6 +11,7 @@
+ #include "Services/NetworkPredictionService_Finalize.inl"
+ #include "Services/NetworkPredictionService_Input.inl"
+ #include "Services/NetworkPredictionService_Interpolate.inl"
++#include "NetworkPredictionProxy.h"
+ #include "Services/NetworkPredictionService_Rollback.inl"
+ #include "Services/NetworkPredictionService_ServerRPC.inl"
+ 
+@@ -18,6 +19,31 @@
+ 
+ UNetworkPredictionWorldManager* UNetworkPredictionWorldManager::ActiveInstance=nullptr;
+ 
++static TAutoConsoleVariable<int32> CVarFixedInterpolationRecovery(TEXT("np.FixedInterpolation.Recovery"), 0,
++	TEXT("Enable bounded client fixed interpolation recovery. Does not alter simulation clocks."), ECVF_Default);
++static TAutoConsoleVariable<float> CVarFixedInterpolationRecoveryMaxMS(TEXT("np.FixedInterpolation.RecoveryMaxBufferedMS"), 100.f,
++	TEXT("Maximum buffered presentation time before a rebase; also bounded by ring capacity."), ECVF_Default);
++
++static TAutoConsoleVariable<int32> CVarFixedInterpolationHeadFromRemoteStream(TEXT("np.FixedInterpolation.HeadFromRemoteStream"), 0,
++	TEXT("NP-008: 1 = the presentation cursor targets the newest frame received for interpolated (remote) instances only; the owning pawn's stream never advances it. 0 = stock max(AP, SP)."), ECVF_Default);
++static TAutoConsoleVariable<int32> CVarFixedInterpolationKeepHistoryOnRecovery(TEXT("np.FixedInterpolation.KeepHistoryOnRecovery"), 0,
++	TEXT("NP-008: 1 = a recovery rebase keeps each remote instance's retained frame range; 0 = stock (history forgotten, instance hidden until two new frames)."), ECVF_Default);
++
++static TAutoConsoleVariable<float> CVarFixedInterpolationCatchUpMaxRate(TEXT("np.FixedInterpolation.CatchUpMaxRate"), 1.05f,
++	TEXT("NP-008: maximum presentation catch-up rate, reached at RecoveryMaxBufferedMS of backlog. 1.05 = stock two-rate behaviour."), ECVF_Default);
++static TAutoConsoleVariable<float> CVarFixedInterpolationRecoveryHardLimitMS(TEXT("np.FixedInterpolation.RecoveryHardLimitMS"), 0.f,
++	TEXT("NP-008: backlog (ms) beyond which the cursor is rebased instead of catching up; bounded by ring capacity. 0 = stock (rebase at RecoveryMaxBufferedMS)."), ECVF_Default);
++double UE::Net::FixedInterpolationRecovery::CatchUpMaxRate() { return CVarFixedInterpolationCatchUpMaxRate.GetValueOnGameThread(); }
++double UE::Net::FixedInterpolationRecovery::RecoveryHardLimitMS() { return CVarFixedInterpolationRecoveryHardLimitMS.GetValueOnGameThread(); }
++
++bool UE::Net::FixedInterpolationRecovery::IsHeadFromRemoteStream() { return CVarFixedInterpolationHeadFromRemoteStream.GetValueOnGameThread() != 0; }
++bool UE::Net::FixedInterpolationRecovery::KeepHistoryOnRecovery() { return CVarFixedInterpolationKeepHistoryOnRecovery.GetValueOnGameThread() != 0; }
++
++bool UE::Net::FixedInterpolationRecovery::IsEnabled()
++{
++	return CVarFixedInterpolationRecovery.GetValueOnGameThread() != 0;
++}
++
+ // -----------------------------------------------------------------------------------------------
+ //
+ // -----------------------------------------------------------------------------------------------
+@@ -309,6 +335,7 @@ void UNetworkPredictionWorldManager::ReconcileSimulationsPostNetworkUpdate_Inter
+ 	// -------------------------------------------------------------------------
+ 
+ 	// Don't reconcile FixedTick interpolates until we've started interpolation
++	PrepareFixedInterpolationRecovery();
+ 	// This makes the service's implementation easier if it can rely on a known
+ 	// ToFrame while reconciling network updates
+ 	if (FixedTickState.Interpolation.ToFrame != INDEX_NONE)
+@@ -693,6 +720,114 @@ void UNetworkPredictionWorldManager::TickIndependentSimulations()
+ // -------------------------------------------------------------------------
+ // Interpolation
+ // -------------------------------------------------------------------------
++int32 UNetworkPredictionWorldManager::FixedPresentationHead() const
++{
++	return UE::Net::FixedInterpolationRecovery::PresentationHead(FixedTickState.Interpolation.LatestRecvFrameAP, FixedTickState.Interpolation.LatestRecvFrameSP,
++		Services.FixedInterpolate.Array.Num() > 0, UE::Net::FixedInterpolationRecovery::IsHeadFromRemoteStream());
++}
++
++void UNetworkPredictionWorldManager::SetFixedPresentationCursor(double PresentedFrame)
++{
++	auto& Interpolation = FixedTickState.Interpolation;
++	const int32 Latest = FixedPresentationHead();
++	if (Latest < 1)
++	{
++		return;
++	}
++	const int32 From = FMath::Min(FMath::FloorToInt32(PresentedFrame), Latest - 1);
++	Interpolation.ToFrame = From + 1;
++	Interpolation.PCT = static_cast<float>(PresentedFrame - From);
++	Interpolation.AccumulatedTimeMS = Interpolation.PCT * FixedTickState.FixedStepRealTimeMS;
++	Interpolation.InterpolatedTimeMS = From * FixedTickState.FixedStepMS
++		+ static_cast<int32>(Interpolation.PCT * FixedTickState.FixedStepMS);
++}
++
++bool UNetworkPredictionWorldManager::PrepareFixedInterpolationRecovery()
++{
++	if (!UE::Net::FixedInterpolationRecovery::IsEnabled() || !GetWorld() || GetWorld()->GetNetMode() != NM_Client) return false;
++	auto& Interpolation = FixedTickState.Interpolation;
++	const int32 Latest = FixedPresentationHead();
++	const double Step = FixedTickState.FixedStepRealTimeMS;
++	int32 Capacity = UE_NP::NumFramesStorage;
++	for (const auto& Service : Services.FixedInterpolate.Array) Capacity = FMath::Min(Capacity, Service->GetMinimumFrameCapacity());
++	if (Latest < 1 || Latest >= MAX_int32 - 1 || !FMath::IsFinite(Step) || Step <= 0.0 || Capacity < 4)
++	{
++		FixedPresentationStatus.bValid = false;
++		return false;
++	}
++	const double Target = FMath::Clamp(static_cast<double>(Settings.FixedTickInterpolationBufferedMS), Step, (Capacity - 3.0) * Step);
++	const double ConfiguredMaximum = CVarFixedInterpolationRecoveryMaxMS.GetValueOnGameThread();
++	const double SoftMaximum = FMath::Clamp(FMath::IsFinite(ConfiguredMaximum) ? ConfiguredMaximum : 100.0,
++		Target + Step, (Capacity - 2.0) * Step);
++	// NP-008: with a hard limit configured, backlog between the soft maximum and the hard limit is absorbed by graded catch-up
++	// (RunBoundedFixedInterpolation); only beyond the hard limit is the cursor rebased. Stock: the soft maximum rebases.
++	const double ConfiguredHardLimit = UE::Net::FixedInterpolationRecovery::RecoveryHardLimitMS();
++	const double Maximum = ConfiguredHardLimit > 0.0 && FMath::IsFinite(ConfiguredHardLimit)
++		? FMath::Clamp(ConfiguredHardLimit, SoftMaximum, (Capacity - 2.0) * Step) : SoftMaximum;
++	const double Presented = static_cast<double>(Interpolation.ToFrame) - 1.0 + Interpolation.PCT;
++	const bool bInitializing = Interpolation.ToFrame <= 0;
++	const bool bInvalid = !FMath::IsFinite(Presented) || !FMath::IsFinite(Interpolation.PCT)
++		|| Interpolation.PCT < 0.f || Interpolation.PCT > 1.f;
++	const double Backlog = (Latest - Presented) * Step;
++	if (!bInitializing && !bInvalid && Backlog <= Maximum && Presented <= Latest) return false;
++	const double NewFrame = UE::Net::FixedInterpolationRecovery::TargetFrame(Latest, Step, Target, Capacity);
++	if (NewFrame < 0.0) return false;
++	SetFixedPresentationCursor(NewFrame);
++	FixedPresentationStatus.bValid = false;
++	// NP-008: a rebase moves the cursor; the frames each remote instance retains are still true and may keep being interpolated.
++	for (const auto& Service : Services.FixedInterpolate.Array) Service->ResetPresentationHistory(Interpolation.ToFrame - 1, UE::Net::FixedInterpolationRecovery::KeepHistoryOnRecovery());
++	bFixedPresentationRebased = true;
++	return true;
++}
++
++bool UNetworkPredictionWorldManager::GetFixedInterpolatedPresentation(FNetworkPredictionID ID, FNetworkPredictionInstancePresentation& Out) const
++{
++	for (const TUniquePtr<IFixedInterpolateService>& Service : Services.FixedInterpolate.Array)
++	{
++		if (Service && Service->GetInstancePresentation(ID, Out)) return true;
++	}
++	return false;
++}
++
++bool FNetworkPredictionProxy::GetFixedInterpolatedPresentation(FNetworkPredictionInstancePresentation& Out) const
++{
++	return WorldManager && WorldManager->GetFixedInterpolatedPresentation(ID, Out);
++}
++
++void UNetworkPredictionWorldManager::RunBoundedFixedInterpolation(float DeltaSeconds)
++{
++	PrepareFixedInterpolationRecovery();
++	auto& Interpolation = FixedTickState.Interpolation;
++	const int32 Latest = FixedPresentationHead();
++	if (Interpolation.ToFrame <= 0 || Latest < 1)
++	{
++		FixedPresentationStatus.bValid = false;
++		return;
++	}
++	// Initialization may occur after this frame's receive-reconcile phase.
++	if (bFixedPresentationRebased)
++	{
++		for (const auto& Service : Services.FixedInterpolate.Array) Service->Reconcile(&FixedTickState);
++	}
++	else
++	{
++		const double Presented = static_cast<double>(Interpolation.ToFrame) - 1.0 + Interpolation.PCT;
++		SetFixedPresentationCursor(UE::Net::FixedInterpolationRecovery::Advance(Presented, Latest, DeltaSeconds,
++			FixedTickState.FixedStepRealTimeMS, Settings.FixedTickInterpolationBufferedMS,
++			UE::Net::FixedInterpolationRecovery::CatchUpMaxRate(), CVarFixedInterpolationRecoveryMaxMS.GetValueOnGameThread()));
++	}
++	bFixedPresentationRebased = false;
++	for (const auto& Service : Services.FixedInterpolate.Array)
++	{
++		Service->FinalizeFrame(DeltaSeconds, &FixedTickState);
++	}
++	// Publish only after all services finish. Rebased pending frames are never reported as already visible.
++	FixedPresentationStatus.FromFrame = Interpolation.ToFrame - 1;
++	FixedPresentationStatus.Fraction = Interpolation.PCT;
++	FixedPresentationStatus.bValid = UE::Net::FixedInterpolationRecovery::IsFinalizedCursorValid(
++		FixedPresentationStatus.FromFrame, Interpolation.PCT, Latest);
++}
++
+ void UNetworkPredictionWorldManager::RunInterpolation()
+ {
+ 	TRACE_CPUPROFILER_EVENT_SCOPE(NetworkPrediction::Interpolation);
+@@ -700,7 +835,11 @@ void UNetworkPredictionWorldManager::RunInterpolation()
+ 	const float DeltaTimeSeconds = CachedFrameDeltaTimeSeconds;
+ 	const float fEngineFrameDeltaTimeMS = DeltaTimeSeconds * 1000.f;
+ 
+-	if (Services.FixedInterpolate.Array.Num() > 0)
++	if (UE::Net::FixedInterpolationRecovery::IsEnabled() && GetWorld() && GetWorld()->GetNetMode() == NM_Client)
++	{
++		RunBoundedFixedInterpolation(DeltaTimeSeconds);
++	}
++	else if (Services.FixedInterpolate.Array.Num() > 0)
+ 	{
+ 		const int32 LatestRecvFrame = FMath::Max(FixedTickState.Interpolation.LatestRecvFrameAP, FixedTickState.Interpolation.LatestRecvFrameSP);
+ 		if (LatestRecvFrame != INDEX_NONE)
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionPresentationStorageTests.cpp b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionPresentationStorageTests.cpp
+index f789dd6d5ef9e6a1c2478ee1d9ce4cd0c009b932..ef1a0d212af422d039dbbb3b5c2d319727b532fa 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionPresentationStorageTests.cpp
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionPresentationStorageTests.cpp
+@@ -110,4 +110,115 @@ bool FNetworkPredictionPresentationStorageTest::RunTest(const FString& Parameter
+ 	return true;
+ }
+ 
++namespace UE::Net::Private
++{
++static void AddStorageInstance(TModelDataStore<FPresentationStorageTestModel>& Store, FNetworkPredictionID ID, FNetworkPredictionStateView* View)
++{
++	Store.Instances.FindOrAdd(ID).Info.View = View;
++	Store.Frames.FindOrAdd(ID);
++	auto& Recv = Store.ClientRecv.FindOrAdd(ID);
++	Recv.InstanceIdx = Store.Instances.GetIndexChecked(ID);
++	Recv.FramesIdx = Store.Frames.GetIndexChecked(ID);
++}
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionFixedRecoveryServiceTest,
++	"NetworkPrediction.Interpolation.BoundedRecoveryHistory",
++	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++
++bool FNetworkPredictionFixedRecoveryServiceTest::RunTest(const FString& Parameters)
++{
++	using namespace UE::Net::Private;
++	TModelDataStore<FPresentationStorageTestModel> Store;
++	TFixedInterpolateService<FPresentationStorageTestModel> Service(&Store);
++	FNetworkPredictionStateView View;
++	const FNetworkPredictionID ID(1);
++	AddStorageInstance(Store, ID, &View);
++	Service.RegisterInstance(ID);
++	const int32 Index = Store.ClientRecv.GetIndexChecked(ID);
++	Store.ClientRecvBitMask.Init(false, Index + 1);
++	FFixedTickState Tick;
++	Tick.FixedStepMS = 7;
++	Tick.FixedStepRealTimeMS = 7.8125f;
++	Tick.Interpolation.ToFrame = 101;
++	auto Receive = [&](int32 Frame, float Value)
++	{
++		auto& Recv = Store.ClientRecv.GetByIndexChecked(Index);
++		Recv.ServerFrame = Frame;
++		Recv.SyncState.Get()->Value = Value;
++		Store.ClientRecvBitMask[Index] = true;
++		Service.ReconcileBounded(&Tick);
++	};
++	Receive(100, 0.f);
++	TestFalse(TEXT("One received state is not two endpoints"), Service.Instances[Index].bTwoValidFrames);
++	Receive(102, 2.f);
++	TestEqual(TEXT("Retained gap is interpolated"), Store.Frames.FindOrAdd(ID).Buffer[101].SyncState.Get()->Value, 1.f);
++	Receive(101, 99.f);
++	TestEqual(TEXT("Reordered state does not roll back latest receive"), Service.Instances[Index].LastReceivedFrame, 102);
++	Receive(10000, 5.f);
++	TestEqual(TEXT("Large gap starts a fresh valid range"), Service.Instances[Index].FirstValidFrame, 10000);
++	TestFalse(TEXT("Large gap cannot fabricate old endpoints"), Service.Instances[Index].bTwoValidFrames);
++	Service.ResetPresentationHistory(9997, false);
++	// Assert the state actually consumed by Mover, not shadow bookkeeping without production readers.
++	View.PendingFrame = 101;
++	View.SimTimeMS = 785;
++	void* const HeldSync = View.PresentationSyncState;
++	void* const HeldAux = View.PresentationAuxState;
++	Service.Instances[Index].SyncState.Get()->Value = 9.f;
++	Service.FinalizeBounded(&Tick); // Unavailable endpoints: no driver callbacks should run.
++	TestEqual(TEXT("Holding does not relabel view frame"), View.PendingFrame, 101);
++	TestEqual(TEXT("Holding does not relabel view simulation time"), View.SimTimeMS, 785);
++	TestTrue(TEXT("Holding retains its owned presentation sync view"), View.PresentationSyncState == HeldSync);
++	TestTrue(TEXT("Holding retains its owned presentation aux view"), View.PresentationAuxState == HeldAux);
++	TestEqual(TEXT("Holding does not overwrite owned state"), Service.Instances[Index].SyncState.Get()->Value, 9.f);
++	TestTrue(TEXT("Peer unavailability does not invalidate a completed shared cursor"),
++		UE::Net::FixedInterpolationRecovery::IsFinalizedCursorValid(100, 0.5f, 102));
++	TestEqual(TEXT("Rebase invalidates received range"), Service.Instances[Index].LastReceivedFrame, INDEX_NONE);
++	return true;
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionFixedRecoveryMathTest,
++	"NetworkPrediction.Interpolation.RecoveryFrameMath",
++	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++
++bool FNetworkPredictionFixedRecoveryMathTest::RunTest(const FString& Parameters)
++{
++	using namespace UE::Net::FixedInterpolationRecovery;
++	TestFalse(TEXT("Invalid cursor cannot stamp commands"), IsFinalizedCursorValid(INDEX_NONE, 0.f, 102));
++	TestFalse(TEXT("Presentation never moves beyond received data"), IsFinalizedCursorValid(102, 0.1f, 102));
++	TestTrue(TEXT("128 Hz target uses real fractional frames"), FMath::IsNearlyEqual(TargetFrame(1000, 7.8125, 25, 64), 996.8, 0.000001));
++	TestTrue(TEXT("Five-second stall cannot pass received state"), Advance(900, 1000, 5.0, 7.8125, 25) <= 1000);
++	TestTrue(TEXT("Catch-up is at most 1.05x"), Advance(990, 1000, 0.0078125, 7.8125, 25) <= 991.05);
++	TestTrue(TEXT("Invalid step cannot construct a frame"), TargetFrame(1000, 0, 25, 64) < 0);
++	TestTrue(TEXT("Capacity bound retains endpoint room"), TargetFrame(1000, 7.8125, 10000, 8) >= 995.0);
++	// NP-008 graded catch-up: stock parameters keep the two-rate behaviour; a 1.5x ceiling ramps with backlog and never exceeds it.
++	TestTrue(TEXT("Stock rate below one step of excess"), FMath::IsNearlyEqual(CatchUpRate(30.0, 8.0, 25.0, 1.05, 0.0), 1.0));
++	TestTrue(TEXT("Stock rate above one step of excess"), FMath::IsNearlyEqual(CatchUpRate(60.0, 8.0, 25.0, 1.05, 0.0), 1.05));
++	TestTrue(TEXT("Graded rate at the ramp end is the ceiling"), FMath::IsNearlyEqual(CatchUpRate(100.0, 8.0, 25.0, 1.5, 100.0), 1.5));
++	TestTrue(TEXT("Graded rate midway is midway"), FMath::IsNearlyEqual(CatchUpRate(62.5, 8.0, 25.0, 1.5, 100.0), 1.25));
++	TestTrue(TEXT("Graded rate never exceeds the ceiling"), CatchUpRate(400.0, 8.0, 25.0, 1.5, 100.0) <= 1.5);
++	TestTrue(TEXT("Graded advance still never passes received state"), Advance(900, 1000, 5.0, 8.0, 25.0, 1.5, 100.0) <= 1000);
++	// A 110 ms delivery stall (finding 18) at 125 Hz: 14 frames of backlog are recovered in about 30 rendered frames at 1.5x.
++	double P = 986.0; int32 Frames = 0;
++	while (1000.0 - P > 25.0 / 8.0 + 1e-6 && Frames < 200) { P = Advance(P, 1000, 0.008, 8.0, 25.0, 1.5, 100.0); ++Frames; }
++	TestTrue(TEXT("Stall of 14 frames absorbed within 40 rendered frames without a rebase"), Frames <= 40);
++	return true;
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionPresentationHeadTest,
++	"NetworkPrediction.Interpolation.PresentationHead",
++	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++
++bool FNetworkPredictionPresentationHeadTest::RunTest(const FString& Parameters)
++{
++	using namespace UE::Net::FixedInterpolationRecovery;
++	// PIE 2026-09-17 02:01, second client while its pawn was owned: AP 3220, SP 3200, cursor endpoint 3217 (17 frames past the remote data).
++	TestEqual(TEXT("Stock head follows the owner's newer stream"), PresentationHead(3220, 3200, true, false), 3220);
++	TestEqual(TEXT("Remote-stream head follows the remote data"), PresentationHead(3220, 3200, true, true), 3200);
++	TestEqual(TEXT("After unpossession the remote stream is ahead either way"), PresentationHead(3432, 3596, true, true), 3596);
++	TestEqual(TEXT("No interpolated instances: stock selection"), PresentationHead(3220, INDEX_NONE, false, true), 3220);
++	TestEqual(TEXT("Interpolated instances but no remote frame yet: wait"), PresentationHead(3220, INDEX_NONE, true, true), (int32)INDEX_NONE);
++	TestEqual(TEXT("Stock with only remote data"), PresentationHead(INDEX_NONE, 50, true, false), 50);
++	return true;
++}
+ #endif
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionComponent.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionComponent.h
+index 923f935d2ba22c4331473c7473223d0ff6a5a0e8..46836f564b0a2c2ed4306b31598d4cb0eeb7c9bb 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionComponent.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionComponent.h
+@@ -70,6 +70,12 @@ protected:
+ 	UPROPERTY()
+ 	FReplicationProxy ReplicationProxy_ServerRPC;
+ 
++public:
++	/** NP-013: this instance's server-assigned, replicated NetworkPrediction ID (identical on server and clients). */
++	FNetworkPredictionID GetNetworkPredictionID() const { return NetworkPredictionProxy.GetID(); }
++	/** NP-013: which received frames this simulated proxy's presented state was built from; see UNetworkPredictionWorldManager. */
++	bool GetFixedInterpolatedPresentation(struct FNetworkPredictionInstancePresentation& Out) const { return NetworkPredictionProxy.GetFixedInterpolatedPresentation(Out); }
++
+ private:
+ 	// Used to watch for controller changes that indicate the net role may also need to be checked again
+ 	UFUNCTION()
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionCues.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionCues.h
+index bb59a659538b65afa22b0c030d2dc292ea7c4add..29147cea510194f945741254d7318b44d5c13c12 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionCues.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionCues.h
+@@ -534,6 +534,22 @@ struct FNetSimCueDispatcher
+ 
+ 	virtual FString GetDebugName() const = 0;
+ 
++	/** Skip missed interpolation-only cosmetics, retaining uniqueness records.
++	 * Simulation/resimulation cues and rollback callbacks are not affected. */
++	void SkipUndispatchedInterpolatedCuesBefore(int32 FirstPresentationFrame)
++	{
++		if (FirstPresentationFrame < 0) return;
++		for (FSavedCue& Cue : SavedCues)
++		{
++			if (Cue.bNetConfirmed && !Cue.bResimulates && !Cue.bDispatched
++				&& Cue.ReplicationTarget == ENetSimCueReplicationTarget::Interpolators
++				&& Cue.Frame >= 0 && Cue.Frame < FirstPresentationFrame)
++			{
++				Cue.bDispatched = true;
++			}
++		}
++	}
++
+ protected:
+ 
+ 	bool EnsureValidContext()
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionInterpolationRecovery.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionInterpolationRecovery.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9e3ccc82b983b571f792e76957d85d23ef0e4ad
+--- /dev/null
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionInterpolationRecovery.h
+@@ -0,0 +1,105 @@
++// Copyright Epic Games, Inc. All Rights Reserved.
++#pragma once
++
++#include "CoreMinimal.h"
++
++/** Completed client presentation only. Not a simulation clock or lag-compensation permission. */
++struct FNetworkPredictionPresentationStatus
++{
++	int32 FromFrame = INDEX_NONE;
++	float Fraction = 0.f;
++	/** Shared cursor finalized within received bounds; NOT a promise about every actor. */
++	bool bValid = false;
++};
++
++/**
++ * NP-013: where one interpolation buffer frame's state came from. A received frame has FromReceived == ToReceived == Frame; a
++ * frame filled between two receipts holds Interpolate(Buffer[FromReceived], Buffer[ToReceived], (Frame - FromReceived) /
++ * (ToReceived - FromReceived)).
++ */
++struct FNetworkPredictionFrameSource
++{
++	int32 Frame = INDEX_NONE;
++	int32 FromReceived = INDEX_NONE;
++	int32 ToReceived = INDEX_NONE;
++
++	bool IsValid() const { return Frame >= 0 && FromReceived >= 0 && FromReceived <= Frame && Frame <= ToReceived && (FromReceived < ToReceived || FromReceived == Frame); }
++};
++
++/**
++ * NP-013: what one fixed-tick interpolated instance currently presents: Interpolate(Buffer[From.Frame], Buffer[To.Frame], Fraction).
++ * While the instance is held this stays its last presentation; it never acquires a newer frame.
++ * Only the bounded interpolation path (FixedInterpolationRecovery enabled) records it.
++ */
++struct FNetworkPredictionInstancePresentation
++{
++	FNetworkPredictionFrameSource From;
++	FNetworkPredictionFrameSource To;
++	float Fraction = 0.f;
++
++	bool IsValid() const
++	{
++		return From.IsValid() && To.IsValid() && FMath::IsFinite(Fraction) && Fraction >= 0.f && Fraction <= 1.f
++			&& (To.Frame == From.Frame + 1 || (To.Frame == From.Frame && Fraction == 0.f));
++	}
++};
++
++namespace UE::Net::FixedInterpolationRecovery
++{
++	NETWORKPREDICTION_API bool IsEnabled();
++	/** NP-008: the presentation head is the newest frame received for interpolated (remote) instances; the owning pawn's stream never advances it. Stock: max(AP, SP). */
++	NETWORKPREDICTION_API bool IsHeadFromRemoteStream();
++	/** NP-008: a recovery rebase keeps each instance's retained frame range instead of forgetting it (stock hides every remote until two new frames arrive). */
++	NETWORKPREDICTION_API bool KeepHistoryOnRecovery();
++	/** NP-008: maximum catch-up rate (stock 1.05) and the backlog at which a rebase is forced (0 = stock: the RecoveryMaxBufferedMS limit). */
++	NETWORKPREDICTION_API double CatchUpMaxRate();
++	NETWORKPREDICTION_API double RecoveryHardLimitMS();
++	/**
++	 * Newest frame the presentation cursor may target. With the remote-stream head and interpolated instances present, this is the
++	 * newest frame received for them; INDEX_NONE until one arrives (the cursor waits instead of starting on the owner's stream).
++	 * A client-controlled simulation that is itself interpolated (non-predictive) is not covered by the remote-stream head.
++	 */
++	inline int32 PresentationHead(int32 LatestRecvFrameAP, int32 LatestRecvFrameSP, bool bHasInterpolatedInstances, bool bRemoteStreamOnly)
++	{
++		if (bRemoteStreamOnly && bHasInterpolatedInstances)
++		{
++			return LatestRecvFrameSP >= 0 ? LatestRecvFrameSP : INDEX_NONE;
++		}
++		return FMath::Max(LatestRecvFrameAP, LatestRecvFrameSP);
++	}
++
++	inline bool IsFinalizedCursorValid(int32 FromFrame, float Fraction, int32 LatestFrame)
++	{
++		return FromFrame >= 0 && FMath::IsFinite(Fraction) && Fraction >= 0.f && Fraction <= 1.f
++			&& static_cast<double>(FromFrame) + Fraction <= LatestFrame;
++	}
++
++	inline double TargetFrame(int32 LatestFrame, double StepMS, double TargetMS, int32 Capacity)
++	{
++		if (LatestFrame < 1 || !FMath::IsFinite(StepMS) || StepMS <= 0.0 || Capacity < 4) return -1.0;
++		const double SafeTargetMS = FMath::Clamp(TargetMS, StepMS, (Capacity - 3.0) * StepMS);
++		return FMath::Max(0.0, LatestFrame - SafeTargetMS / StepMS);
++	}
++
++	/**
++	 * Catch-up rate for a cursor RemainingMS behind its target. Stock: 1.05 whenever more than one step behind. NP-008 graded
++	 * (MaxRate > 1.05 and RampMS > TargetMS): the rate rises linearly from 1.0 at the target to MaxRate at RampMS of backlog, so a
++	 * delivery stall of about RampMS is absorbed in a few hundred milliseconds instead of being rebased.
++	 */
++	inline double CatchUpRate(double RemainingMS, double StepMS, double TargetMS, double MaxRate, double RampMS)
++	{
++		if (RemainingMS <= TargetMS + StepMS) return 1.0;
++		if (!FMath::IsFinite(MaxRate) || MaxRate <= 1.05 || !FMath::IsFinite(RampMS) || RampMS <= TargetMS + StepMS) return 1.05;
++		const double Alpha = FMath::Clamp((RemainingMS - TargetMS) / (RampMS - TargetMS), 0.0, 1.0);
++		return 1.0 + (MaxRate - 1.0) * Alpha;
++	}
++	inline double Advance(double Presented, int32 LatestFrame, double DeltaSeconds, double StepMS, double TargetMS, double MaxRate = 1.05, double RampMS = 0.0)
++	{
++		if (!FMath::IsFinite(Presented) || !FMath::IsFinite(DeltaSeconds) || DeltaSeconds < 0.0
++			|| !FMath::IsFinite(StepMS) || StepMS <= 0.0) return Presented;
++		const double NormalAdvance = DeltaSeconds * 1000.0 / StepMS;
++		const double RemainingMS = (LatestFrame - Presented - NormalAdvance) * StepMS;
++		const double Rate = CatchUpRate(RemainingMS, StepMS, TargetMS, MaxRate, RampMS);
++		return FMath::Min(static_cast<double>(LatestFrame), Presented + NormalAdvance * Rate);
++	}
++}
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionProxy.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionProxy.h
+index 7ef9ec8ac1f7a63e7c311912b627250da957dd32..6310f3ea9f871a167b7b550816125c450aef6cef 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionProxy.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionProxy.h
+@@ -242,9 +242,13 @@ struct FNetworkPredictionProxy
+ 	int32 GetTotalSimTimeMS() const { return View.SimTimeMS; }
+ 	ENetRole GetCachedNetRole() const { return CachedNetRole; }
+ 	bool GetCachedHasNetConnection() const { return bCachedHasNetConnection; }
++	/** NP-013: see UNetworkPredictionWorldManager::GetFixedInterpolatedPresentation. */
++	NETWORKPREDICTION_API bool GetFixedInterpolatedPresentation(struct FNetworkPredictionInstancePresentation& Out) const;
+ 
+ public:	// Direct accessors for Iris replication support only
+ 	FNetworkPredictionID& GetID() { return ID; }
++	/** NP-013: read-only identity for game code (server-assigned and replicated, so identical on server and clients). */
++	const FNetworkPredictionID& GetID() const { return ID; }
+ 	FNetworkPredictionInstanceArchetype& GetCachedArchetype() { return CachedArchetype; }
+ 
+ private:
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h
+index ec11cdb3036b219da5d4661520f710de6487c1af..a9aa815263d3b0bd059eb656b9f2f9556a5d5027 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionWorldManager.h
+@@ -112,6 +112,13 @@ public:
+ 
+ 	const FFixedTickState& GetFixedTickState() const { return FixedTickState; }
+ 	const FVariableTickState& GetVariableTickState() const { return VariableTickState; }
++	/** Last completed presentation, invalidated immediately on recovery. Never a pending cursor. */
++	const FNetworkPredictionPresentationStatus& GetFixedPresentationStatus() const { return FixedPresentationStatus; }
++	/**
++	 * NP-013: which received frames ID's currently presented state was built from, and whether it is held on an older presentation.
++	 * Fixed-tick interpolated (simulated proxy) instances on the bounded interpolation path only; false otherwise.
++	 */
++	UE_API bool GetFixedInterpolatedPresentation(FNetworkPredictionID ID, FNetworkPredictionInstancePresentation& Out) const;
+ 
+ 	// How this world's phases are actually being scheduled. Resolved once during startup rather than read from
+ 	// Settings, because settings can be edited while the world runs and switching schedulers mid frame would
+@@ -243,6 +250,14 @@ private:
+ 	FOnHandleDeferredServiceConfig DeferredServiceConfigDelegate;
+ 	bool bLockServices = false; // Services are locked and we can't
+ 
++	FNetworkPredictionPresentationStatus FixedPresentationStatus;
++	bool bFixedPresentationRebased = false;
++	bool PrepareFixedInterpolationRecovery();
++	void RunBoundedFixedInterpolation(float DeltaSeconds);
++	void SetFixedPresentationCursor(double PresentedFrame);
++	/** NP-008: newest frame the presentation cursor may target (see UE::Net::FixedInterpolationRecovery::PresentationHead). */
++	int32 FixedPresentationHead() const;
++
+ 	// ---------------------------------------
+ 
+ 	template<typename ModelDef>
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceMap.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceMap.h
+index a1f4ffaee5aba5d43fdfdfc8ceb4ae2e6dcf92c7..2c2f047dd72259c31e6ebcd012905559d598bc39 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceMap.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceMap.h
+@@ -45,6 +45,13 @@ struct TInstanceMap
+ 		return Lookup.FindChecked((int32)ID).idx;
+ 	}
+ 
++	/** NP-013: read-only lookup; INDEX_NONE when ID is not registered (never adds). */
++	int32 FindIndex(const FNetworkPredictionID& ID) const
++	{
++		const FIndex* MappedIdx = Lookup.Find((int32)ID);
++		return MappedIdx ? MappedIdx->idx : INDEX_NONE;
++	}
++
+ 	int32 GetIndex(const FNetworkPredictionID& ID)
+ 	{
+ 		FIndex& MappedIdx = Lookup.FindOrAdd((int32)ID);
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Interpolate.inl b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Interpolate.inl
+index fc908b055d760f092bb29d469f6e7065200c0e7c..e08d9b05dbafc8217caf0d3c1a080d2b8de92b59 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Interpolate.inl
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Interpolate.inl
+@@ -8,6 +8,7 @@
+ #include "NetworkPredictionTickState.h"
+ #include "NetworkPredictionTrace.h"
+ #include "NetworkPredictionUtil.h"
++#include "NetworkPredictionInterpolationRecovery.h"
+ #include "Services/NetworkPredictionInstanceData.h"
+ 
+ // Interpolation does generic linear interpolation on received replicated data.
+@@ -57,6 +58,11 @@ public:
+ 	virtual ~IFixedInterpolateService() = default;
+ 	virtual void Reconcile(const FFixedTickState* TickState) = 0;
+ 	virtual void FinalizeFrame(float DeltaTimeSeconds, const FFixedTickState* TickState) = 0;
++	virtual int32 GetMinimumFrameCapacity() const = 0;
++	/** bKeepRetainedHistory (NP-008): keep each instance's valid frame range across a cursor rebase; false forgets it (replay seeks, stock recovery). */
++	virtual void ResetPresentationHistory(int32 NewFromFrame, bool bKeepRetainedHistory) = 0;
++	/** NP-013: the frames ID's presented state was built from; false when this service does not interpolate ID or has not presented it. */
++	virtual bool GetInstancePresentation(FNetworkPredictionID ID, FNetworkPredictionInstancePresentation& Out) const = 0;
+ };
+ 
+ template<typename InModelDef>
+@@ -85,8 +91,10 @@ public:
+ 		const SIZE_T PreviousSize = Instances.GetAllocatedSize();
+ 		FSparseArrayAllocationInfo AllocInfo = Instances.InsertUninitialized(ClientRecvIdx);
+ 		new (AllocInfo.Pointer) FInstance(ID.GetTraceID(), InstanceDataIdx, DataStore->Frames.GetIndexChecked(ID));
++		FInstance& Registered = *(FInstance*)AllocInfo.Pointer;
++		Registered.Sources.SetNum(DataStore->Frames.GetByIndexChecked(Registered.FramesIdx).Buffer.Capacity());
+ 
+-		// Growing the sparse array can relocate inline states and invalidate existing views.
++		// Growing the sparse array can relocate inline states and invalidates existing views.
+ 		if (PreviousSize != Instances.GetAllocatedSize())
+ 		{
+ 			UpdateAllInstancePresentationViews();
+@@ -117,8 +125,14 @@ public:
+ 		Instances.RemoveAt(ClientRecvIdx);
+ 	}
+ 
++
+ 	void Reconcile(const FFixedTickState* TickState) final override
+ 	{
++		if (UE::Net::FixedInterpolationRecovery::IsEnabled())
++		{
++			ReconcileBounded(TickState);
++			return;
++		}
+ 		const int32 FixedStepMS = TickState->FixedStepMS;
+ 		const int32 FromFrame = TickState->Interpolation.ToFrame-1;
+ 		const int32 ToFrame = TickState->Interpolation.ToFrame;
+@@ -202,10 +216,17 @@ public:
+ 
+ 	void FinalizeFrame(float DeltaTimeSeconds, const FFixedTickState* TickState) final override
+ 	{
++		if (UE::Net::FixedInterpolationRecovery::IsEnabled())
++		{
++			FinalizeBounded(TickState);
++			return;
++		}
+ 		const int32 FromFrame = TickState->Interpolation.ToFrame-1;
+ 		const int32 ToFrame = TickState->Interpolation.ToFrame;
+ 		const float PCT = TickState->Interpolation.PCT;
+ 		const int32 InterpolatedTimeMS = TickState->Interpolation.InterpolatedTimeMS;
++		// NP-013: this path copies content forward instead of bridging receipts, so it records no presentation sources.
++		for (auto& Instance : Instances) Instance.Presented = {};
+ 
+ 		npEnsureSlow(FromFrame > INDEX_NONE);
+ 		npEnsureSlow(ToFrame > FromFrame);
+@@ -282,9 +303,114 @@ public:
+ 		}
+ 	}
+ 
+-private:
++	int32 GetMinimumFrameCapacity() const final override
++	{
++		int32 Capacity = UE_NP::NumFramesStorage;
++		for (const auto& Instance : Instances)
++		{
++			Capacity = FMath::Min(Capacity, DataStore->Frames.GetByIndexChecked(Instance.FramesIdx).Buffer.Capacity());
++		}
++		return Capacity;
++	}
++
++	void ResetPresentationHistory(int32 NewFromFrame, bool bKeepRetainedHistory) final override
++	{
++		for (auto& Instance : Instances)
++		{
++			if (!bKeepRetainedHistory)
++			{
++				Instance.FirstValidFrame = INDEX_NONE;
++				Instance.LastReceivedFrame = INDEX_NONE;
++				Instance.LastWrittenFrame = INDEX_NONE;
++				Instance.bTwoValidFrames = false;
++				// NP-013: forgotten receipts are not a source. The last presentation still describes what is shown until replaced.
++				for (FNetworkPredictionFrameSource& Source : Instance.Sources) Source = {};
++			}
++			// FinalizeBounded still refuses any From/To outside [FirstValidFrame, LastReceivedFrame], so kept history is never extrapolated.
++			Instance.MinimumCueFrame = NewFromFrame;
++		}
++	}
++
+ 
++	bool GetInstancePresentation(FNetworkPredictionID ID, FNetworkPredictionInstancePresentation& Out) const final override
++	{
++		const int32 Index = DataStore->ClientRecv.FindIndex(ID);
++		if (Index == INDEX_NONE || !Instances.IsValidIndex(Index) || !Instances[Index].Presented.IsValid()) return false;
++		Out = Instances[Index].Presented;
++		return true;
++	}
++
++private:
+ 	friend class FNetworkPredictionPresentationStorageTest;
++	friend class FNetworkPredictionFixedRecoveryServiceTest;
++
++
++	void ReconcileBounded(const FFixedTickState* TickState)
++	{
++		NpResizeBitArray(ClientRecvBitMask, DataStore->ClientRecvBitMask.Num());
++		for (TConstDualSetBitIterator<FDefaultBitArrayAllocator,FDefaultBitArrayAllocator> BitIt(ClientRecvBitMask, DataStore->ClientRecvBitMask); BitIt; ++BitIt)
++		{
++			const int32 Index = BitIt.GetIndex();
++			auto& Recv = DataStore->ClientRecv.GetByIndexChecked(Index);
++			auto& Instance = Instances[Index];
++			auto& Frames = DataStore->Frames.GetByIndexChecked(Recv.FramesIdx);
++			DataStore->ClientRecvBitMask[Index] = false;
++			const int32 Frame = Recv.ServerFrame;
++			if (Frame < 0 || Frame <= Instance.LastReceivedFrame || Frames.Buffer.Capacity() < 4) continue;
++			const int64 Gap = static_cast<int64>(Frame) - Instance.LastReceivedFrame;
++			const bool bCanBridge = Instance.FirstValidFrame >= 0 && Instance.LastReceivedFrame >= 0
++				&& Gap < Frames.Buffer.Capacity() - 1;
++			auto& Destination = Frames.Buffer[Frame];
++			Destination.SyncState = Recv.SyncState;
++			Destination.AuxState = Recv.AuxState;
++			Instance.NoteSource(Frame, Frame, Frame);
++			if (bCanBridge)
++			{
++				// Distinct, retained endpoints. Work is bounded by capacity, never elapsed stall duration.
++				for (int32 FillFrame = Instance.LastReceivedFrame + 1; FillFrame < Frame; ++FillFrame)
++				{
++					Interpolate(Instance.LastReceivedFrame, Frame, FillFrame, Frames, Instance, TickState->FixedStepMS);
++				}
++				Instance.FirstValidFrame = FMath::Max(Instance.FirstValidFrame, Frame - Frames.Buffer.Capacity() + 1);
++				Instance.bTwoValidFrames = true;
++			}
++			else
++			{
++				Instance.FirstValidFrame = Frame;
++				Instance.bTwoValidFrames = false;
++			}
++			Instance.LastReceivedFrame = Frame;
++			Instance.LastWrittenFrame = Frame;
++		}
++	}
++
++	void FinalizeBounded(const FFixedTickState* TickState)
++	{
++		const int32 To = TickState->Interpolation.ToFrame;
++		const int32 From = To - 1;
++		for (auto& Instance : Instances)
++		{
++			auto& Frames = DataStore->Frames.GetByIndexChecked(Instance.FramesIdx);
++			if (!Instance.bTwoValidFrames || From < 0 || From < Instance.FirstValidFrame
++				|| To > Instance.LastReceivedFrame || static_cast<int64>(Instance.LastReceivedFrame) - From >= Frames.Buffer.Capacity())
++			{
++				// Keep the last owned presentation state. Do not copy it into a fictitious new frame.
++				continue;
++			}
++			auto& FromState = Frames.Buffer[From];
++			auto& ToState = Frames.Buffer[To];
++			FNetworkPredictionDriver<ModelDef>::Interpolate(SyncAuxType{FromState.SyncState, FromState.AuxState},
++				SyncAuxType{ToState.SyncState, ToState.AuxState}, TickState->Interpolation.PCT, Instance.SyncState, Instance.AuxState);
++			Instance.NotePresented(From, To, TickState->Interpolation.PCT);
++			auto& Data = DataStore->Instances.GetByIndexChecked(Instance.InstanceIdx);
++			FNetworkPredictionDriver<ModelDef>::FinalizeFrame(Data.Info.Driver, Instance.SyncState, Instance.AuxState);
++			Data.Info.View->UpdateView(To, TickState->Interpolation.InterpolatedTimeMS,
++				&Frames.Buffer[TickState->PendingFrame].InputCmd, ToState.SyncState, ToState.AuxState);
++			Data.CueDispatcher->SkipUndispatchedInterpolatedCuesBefore(Instance.MinimumCueFrame);
++			FNetworkPredictionDriver<ModelDef>::DispatchCues(&Data.CueDispatcher.Get(), Data.Info.Driver,
++				From, TickState->Interpolation.InterpolatedTimeMS, TickState->FixedStepMS);
++		}
++	}
+ 
+ 	void UpdateAllInstancePresentationViews()
+ 	{
+@@ -305,6 +431,29 @@ private:
+ 		int32 FramesIdx;
+ 		int32 LastWrittenFrame = INDEX_NONE;
+ 		bool bTwoValidFrames = false;
++		int32 FirstValidFrame = INDEX_NONE;
++		int32 LastReceivedFrame = INDEX_NONE;
++		int32 MinimumCueFrame = INDEX_NONE;
++		/** NP-013: per buffer slot, which receipts produced that frame; and what is presented now (or while held, last). */
++		TArray<FNetworkPredictionFrameSource> Sources;
++		FNetworkPredictionInstancePresentation Presented;
++
++		void NoteSource(int32 Frame, int32 FromReceived, int32 ToReceived)
++		{
++			if (Frame >= 0 && Sources.Num() > 0) Sources[Frame % Sources.Num()] = {Frame, FromReceived, ToReceived};
++		}
++		const FNetworkPredictionFrameSource* FindSource(int32 Frame) const
++		{
++			const FNetworkPredictionFrameSource* Source = Frame >= 0 && Sources.Num() > 0 ? &Sources[Frame % Sources.Num()] : nullptr;
++			return Source && Source->Frame == Frame ? Source : nullptr;
++		}
++		void NotePresented(int32 FromFrame, int32 ToFrame, float Fraction)
++		{
++			const FNetworkPredictionFrameSource* FromSource = FindSource(FromFrame);
++			const FNetworkPredictionFrameSource* ToSource = FindSource(ToFrame);
++			Presented = {};
++			if (FromSource && ToSource) Presented = {*FromSource, *ToSource, Fraction};
++		}
+ 
+ 		// Last interpolated values. Stored here so that we can maintain FNetworkPredictionStateView to them
+ 		TConditionalState<SyncType> SyncState;
+@@ -346,6 +495,7 @@ private:
+ 
+ 		npCheckSlow(SpreadMS != 0);
+ 		const float PCT = (float)InterpolateMS/(float)SpreadMS;
++		Instance.NoteSource(DestFrame, FromSourceFrame, ToSourceFrame);
+ 
+ 		FNetworkPredictionDriver<ModelDef>::Interpolate(SyncAuxType{FromFrameData.SyncState, FromFrameData.AuxState}, SyncAuxType{ToFrameData.SyncState, ToFrameData.AuxState}, 
+ 			PCT, DestFrameData.SyncState, DestFrameData.AuxState);

@@ -1,0 +1,234 @@
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionFixedTickOffsetTests.cpp b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionFixedTickOffsetTests.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..740946e3fc366f6e28935f447237a66a8a744dad
+--- /dev/null
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Private/Tests/NetworkPredictionFixedTickOffsetTests.cpp
+@@ -0,0 +1,140 @@
++// Copyright Epic Games, Inc. All Rights Reserved.
++#if WITH_DEV_AUTOMATION_TESTS
++#include "Misc/AutomationTest.h"
++#include "Components/ActorComponent.h"
++#include "NetworkPredictionDriver.h"
++#include "NetworkPredictionSerialization.h"
++#include "NetworkPredictionTickState.h"
++#include "Serialization/BitReader.h"
++#include "Serialization/BitWriter.h"
++#include "Services/NetworkPredictionInstanceData.h"
++#include "Services/NetworkPredictionService_Rollback.inl"
++
++// NP-016: the client's world-wide fixed-tick Offset across pawn lives. The server AP replicator writes real payloads, the
++// client AP replicator reads them and the production rollback service is queried; no world is needed.
++namespace UE::Net::FixedTickOffsetTests
++{
++struct FState
++{
++	int32 Value = 0;
++	void NetSerialize(const FNetSerializeParams& P) { P.Ar << Value; }
++	void ToString(FAnsiStringBuilderBase& Out) const { Out.Appendf("%d", Value); }
++	bool ShouldReconcile(const FState& Authority) const { return Value != Authority.Value; }
++};
++struct FModel : FNetworkPredictionModelDef
++{
++	static constexpr FModelDefId ID = 1;
++	using StateTypes = TNetworkPredictionStateTypes<FState, FState, FState>;
++	using Driver = UActorComponent;
++	static const TCHAR* GetName() { return TEXT("FixedTickOffsetTest"); }
++};
++
++struct FHarness
++{
++	TModelDataStore<FModel> Server;
++	TModelDataStore<FModel> Client;
++	FFixedTickState ServerTick;
++	FFixedTickState ClientTick;
++	TFixedRollbackService<FModel> Rollback{&Client};
++
++	// One autonomous pawn: server instance plus the client data BindClientNetRecv_Fixed would initialize.
++	void AddPawn(const FNetworkPredictionID ID)
++	{
++		Server.Instances.FindOrAdd(ID);
++		Server.Frames.FindOrAdd(ID);
++		Server.ServerRecv.FindOrAdd(ID);
++		Client.Instances.FindOrAdd(ID).NetRole = ROLE_AutonomousProxy;
++		Client.Frames.FindOrAdd(ID);
++		TClientRecvData<FModel>& Recv = Client.ClientRecv.FindOrAdd(ID);
++		Recv.TraceID = ID.GetTraceID();
++		Recv.InstanceIdx = Client.Instances.GetIndexChecked(ID);
++		Recv.FramesIdx = Client.Frames.GetIndexChecked(ID);
++		Recv.NetRole = ROLE_AutonomousProxy;
++		NpResizeAndSetBit(Client.ClientRecvBitMask, Client.ClientRecv.GetIndexChecked(ID), false);
++		Rollback.RegisterInstance(ID);
++	}
++
++	// The server reports its frame and the client frame it last consumed for ID (INDEX_NONE: none yet); the client receives it.
++	void Deliver(const FNetworkPredictionID ID, const int32 ServerFrame, const int32 LastConsumed, const int32 AuthorityValue)
++	{
++		ServerTick.PendingFrame = ServerFrame;
++		Server.Frames.Find(ID)->Buffer[ServerFrame].SyncState.Get()->Value = AuthorityValue;
++		TServerRecvData_Fixed<FModel>& ServerRecv = *Server.ServerRecv.Find(ID);
++		ServerRecv.LastConsumedFrame = LastConsumed;
++		ServerRecv.LastRecvFrame = LastConsumed;
++
++		FBitWriter Writer(2048, true);
++		TFixedTickReplicator_AP<FModel>::NetSend(FNetSerializeParams(Writer), ID, &Server, &ServerTick);
++		FBitReader Reader(Writer.GetData(), Writer.GetNumBits());
++		const int32 ClientRecvIdx = Client.ClientRecv.GetIndexChecked(ID);
++		Client.ClientRecvBitMask[ClientRecvIdx] = true; // as the client receive binding does
++		TFixedTickReplicator_AP<FModel>::NetRecv(FNetSerializeParams(Reader), Client.ClientRecv.GetByIndexChecked(ClientRecvIdx), &Client, &ClientTick);
++	}
++
++	void SetLocal(const FNetworkPredictionID ID, const int32 LocalFrame, const int32 Value)
++	{
++		Client.Frames.Find(ID)->Buffer[LocalFrame].SyncState.Get()->Value = Value;
++	}
++
++	bool IsPending(const FNetworkPredictionID ID)
++	{
++		return static_cast<bool>(Client.ClientRecvBitMask[Client.ClientRecv.GetIndexChecked(ID)]);
++	}
++};
++}
++
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetworkPredictionFixedTickOffsetAcrossLivesTest,
++	"NetworkPrediction.Transport.FixedTickOffsetAcrossLives",
++	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++bool FNetworkPredictionFixedTickOffsetAcrossLivesTest::RunTest(const FString&)
++{
++	using namespace UE::Net::FixedTickOffsetTests;
++	FHarness H;
++	const FNetworkPredictionID FirstLife(1), SecondLife(2);
++	H.AddPawn(FirstLife);
++	H.AddPawn(SecondLife);
++
++	// A long-lived server world against a fresh client world, as in the alpha.20 client log.
++	constexpr int32 ServerBase = 3933900;
++	constexpr int32 NoRollback = INDEX_NONE;
++	H.ClientTick.PendingFrame = 40;
++
++	// First life before any acknowledgement: the offset is unknown and nothing is mapped, although the authority state
++	// differs from every local slot. Stock mapped the server frame directly and asked for a rollback ahead of PendingFrame.
++	H.Deliver(FirstLife, ServerBase, INDEX_NONE, 7);
++	TestFalse(TEXT("No acknowledgement leaves the offset unknown"), H.ClientTick.bOffsetKnown);
++	TestEqual(TEXT("No acknowledgement leaves the offset unmeasured"), H.ClientTick.Offset, 0);
++	TestEqual(TEXT("An unmapped state requests no rollback"), H.Rollback.QueryRollback(&H.ClientTick), NoRollback);
++	TestFalse(TEXT("An unmapped state is consumed"), H.IsPending(FirstLife));
++
++	// The first acknowledgement measures the offset; the received state maps to the frame after the consumed one.
++	const int32 FirstOffset = (ServerBase + 10) - 30 - 1;
++	H.SetLocal(FirstLife, 31, 8);
++	H.Deliver(FirstLife, ServerBase + 10, 30, 9);
++	TestTrue(TEXT("An acknowledgement makes the offset known"), H.ClientTick.bOffsetKnown);
++	TestEqual(TEXT("An acknowledgement measures the offset"), H.ClientTick.Offset, FirstOffset);
++	TestEqual(TEXT("A mismatch rolls back to the acknowledged local frame"), H.Rollback.QueryRollback(&H.ClientTick), 31);
++
++	// Respawn: the new pawn reports no consumed input for about one round trip. The world offset is kept, so the step
++	// frame and simulation time stay continuous, and the new pawn's unacknowledged state is not reconciled.
++	H.ClientTick.PendingFrame = 140;
++	const FNetSimTimeStep StepBefore = H.ClientTick.GetNextTimeStep();
++	H.Deliver(SecondLife, ServerBase + 100, INDEX_NONE, 5);
++	TestTrue(TEXT("A new life keeps the offset known"), H.ClientTick.bOffsetKnown);
++	TestEqual(TEXT("A new life keeps the measured offset instead of 0"), H.ClientTick.Offset, FirstOffset);
++	TestEqual(TEXT("A new life keeps the step frame continuous"), H.ClientTick.GetNextTimeStep().Frame, StepBefore.Frame);
++	TestEqual(TEXT("A new life keeps the simulation time continuous"), H.ClientTick.GetNextTimeStep().TotalSimulationTime, StepBefore.TotalSimulationTime);
++	TestEqual(TEXT("An unacknowledged new life requests no rollback"), H.Rollback.QueryRollback(&H.ClientTick), NoRollback);
++	TestFalse(TEXT("An unacknowledged state is consumed"), H.IsPending(SecondLife));
++
++	// The new pawn's first acknowledgement re-measures the offset and reconciles normally.
++	H.SetLocal(SecondLife, 126, 4);
++	H.Deliver(SecondLife, ServerBase + 110, 125, 6);
++	TestEqual(TEXT("The new life's acknowledgement re-measures the offset"), H.ClientTick.Offset, (ServerBase + 110) - 125 - 1);
++	TestEqual(TEXT("A mismatch of the acknowledged new life rolls back to its local frame"), H.Rollback.QueryRollback(&H.ClientTick), 126);
++
++	TestFalse(TEXT("Authority never measures an offset"), H.ServerTick.bOffsetKnown);
++	TestEqual(TEXT("Authority offset stays 0"), H.ServerTick.Offset, 0);
++	return true;
++}
++#endif
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSerialization.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSerialization.h
+index b62db281e3f0e68b7b5beeff2213fe0af4ce4f2c..3a088395bc4299c73144cffd3db39f3cc09d29c0 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSerialization.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSerialization.h
+@@ -483,7 +483,10 @@ public:
+ 			// Consider: we could set a flag to indicate this and assume the mapping = tail frame
+ 			// this could cut down on some initial corrections as the first command makes it way through
+ 			// (mainly on initially set but no longer changing state)
+-			TickState->Offset = 0;
++			// NP-016: this packet does not measure the world-wide Offset, so keep the last measured value instead of
++			// resetting it to 0. Every newly spawned autonomous pawn reports INDEX_NONE for about one round trip; the reset
++			// moved this world's step frame and time onto the local clock and mapped server frames straight onto local
++			// history. Before the first acknowledgement in this world Offset stays 0 and bOffsetKnown stays false.
+ 		}
+ 		else
+ 		{
+@@ -500,8 +503,12 @@ public:
+ 			// LastConsumedInputFrame + 1 + Offset = ServerFrame.
+ 
+ 			TickState->Offset = ServerFrame - LastConsumedInputFrame - 1;
++			TickState->bOffsetKnown = true;
+ 		}
+ 
++		// NP-016: per instance, because the world-wide Offset can come from another instance or an earlier life.
++		ClientRecvState.LastConsumedInputFrame = LastConsumedInputFrame;
++
+ 		// AP recv drives fixed tick interpolation
+ 		TickState->Interpolation.LatestRecvFrameAP = ServerFrame;
+ 		TickState->ConfirmedFrame = ServerFrame - TickState->Offset;
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionTickState.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionTickState.h
+index 93939c97efe578aec0a52793dce22d9ef81d3e5c..df78fbbea9ad6465a7d5180832e0c7709353aeb0 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionTickState.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionTickState.h
+@@ -70,6 +70,12 @@ struct FFixedTickState
+ 	// "LocalFrame" = "ServerFrame" - Offset. 
+ 	int32 Offset=0;
+ 
++	// NP-016: whether Offset has been measured in this world, i.e. the server has acknowledged (consumed) one of this
++	// client's input frames. Until then Offset is 0 and server frames cannot be placed on the local timeline. Later
++	// receives without an acknowledgement (a newly spawned pawn) keep the last measured Offset. Authority never measures
++	// an Offset (it stays 0), so this stays false there.
++	bool bOffsetKnown = false;
++
+ 	// Accumulates raw delta time into our fixed steps
+ 	float UnspentTimeMS = 0.f;
+ 
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceData.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceData.h
+index 954c5a00c094ebb8897c828ed4e2474ad3967dbd..cff068b8fbc31566442a0793a2a2efbea324a1f4 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceData.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionInstanceData.h
+@@ -102,6 +102,11 @@ struct TClientRecvData
+ 	int32 ServerFrame = INDEX_NONE; // Fixed tick || Independent AP only
+ 	int32 SimTimeMS; // Independent tick only
+ 
++	// NP-016: fixed tick AP only. The client input frame the server reported as last consumed with ServerFrame. INDEX_NONE
++	// until the server has consumed any input for this instance (every newly spawned pawn, for about one round trip):
++	// that ServerFrame reflects none of this client's input and has no counterpart in local history.
++	int32 LastConsumedInputFrame = INDEX_NONE;
++
+ 	TConditionalState<InputType> InputCmd; // SP Only
+ 	TConditionalState<SyncType>	SyncState;
+ 	TConditionalState<AuxType>	AuxState;
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Rollback.inl b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Rollback.inl
+index 0ea482b2d25c7fc6b5dab7b63db7814d8fa22bf7..d77486afdc3decc83a5536cd4651c4b1d807e0fe 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Rollback.inl
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_Rollback.inl
+@@ -83,6 +83,21 @@ public:
+ 
+ 			UE_NP_TRACE_SIM(ClientRecvData.TraceID);
+ 			
++			// NP-016: only reconcile a received state that can be placed on the local timeline. Without a measured Offset in
++			// this world, or for an AP instance whose server has not consumed any of its input yet (a newly spawned pawn),
++			// ServerFrame - Offset names no local frame that produced this state: the history slot it reads is unrelated and
++			// a mismatch requested a rollback ahead of PendingFrame. Treat it as no new data; the instance reconciles
++			// normally once the server acknowledges its input.
++			if (!TickState->bOffsetKnown || (ClientRecvData.NetRole == ROLE_AutonomousProxy && ClientRecvData.LastConsumedInputFrame == INDEX_NONE))
++			{
++				if (NetworkPredictionCVars::PrintReconciles())
++				{
++					UE_LOGF(LogNetworkPrediction, Log, "Reconcile skipped: Recv Frame %d not mapped to local history yet. Offset known: %d. Last consumed input: %d", ClientRecvData.ServerFrame, TickState->bOffsetKnown ? 1 : 0, ClientRecvData.LastConsumedInputFrame);
++				}
++				DataStore->ClientRecvBitMask[ClientRecvIdx] = false;
++				continue;
++			}
++
+ 			const int32 LocalFrame = ClientRecvData.ServerFrame - Offset;
+ 			typename TInstanceFrameState<ModelDef>::FFrame& LocalFrameData = Frames.Buffer[LocalFrame];
+ 

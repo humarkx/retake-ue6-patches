@@ -1,0 +1,67 @@
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSettings.h b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSettings.h
+index 89302212eec0ee4753d1df65877f9228b37f5704..8d7dcfb1ed74ff5eee115f46f1ad7ac2442914b4 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSettings.h
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/NetworkPredictionSettings.h
+@@ -89,6 +89,10 @@ struct FNetworkPredictionSettings
+ 	UPROPERTY(config, EditAnywhere, Category = Input)
+ 	int32 FixedTickInputSendCount = 6;
+ 
++	/** Avoid duplicate input RPCs on render frames without a new simulation frame. Retains a 100 ms idle retry. */
++	UPROPERTY(config, EditAnywhere, Category = Input)
++	bool bSendInputOnlyWhenFrameAdvances = false;
++
+ 	// Clients should send this number of most recent input commands together per update, for an Independent Tick simulation
+ 	UPROPERTY(config, EditAnywhere, Category = Input)
+ 	int32 IndependentTickInputSendCount = 6;
+diff --git a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_ServerRPC.inl b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_ServerRPC.inl
+index 84cd5d83e279d80196b996c977db9652f78446c9..57618e6e3be8580517933e26754df2f737e5bdcf 100644
+--- a/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_ServerRPC.inl
++++ b/Engine/Plugins/Runtime/NetworkPrediction/Source/NetworkPrediction/Public/Services/NetworkPredictionService_ServerRPC.inl
+@@ -4,6 +4,8 @@
+ #pragma once
+ 
+ #include "NetworkPredictionDriver.h"
++#include "NetworkPredictionSettings.h"
++#include "HAL/PlatformTime.h"
+ #include "Services/NetworkPredictionInstanceData.h"
+ 
+ // The ServerRPCService's job is to tell the Driver to call the Server RPC that sends InputCmds upstream.
+@@ -36,7 +38,7 @@ public:
+ 		TInstanceData<ModelDef>* InstanceData = DataStore->Instances.Find(ID);
+ 		npCheckSlow(InstanceData);
+ 
+-		Instances.Add((int32)ID, FInstance{InstanceData->TraceID, InstanceData->Info.Driver});
++		Instances.Add((int32)ID, FInstance{InstanceData->TraceID, InstanceData->Info.Driver, InstanceData->Info.View});
+ 	}
+ 
+ 	void UnregisterInstance(FNetworkPredictionID ID)
+@@ -46,10 +48,19 @@ public:
+ 
+ 	void CallServerRPC(float DeltaTimeSeconds) final override
+ 	{
++		const bool bGateOnFrame = GetDefault<UNetworkPredictionSettingsObject>()->Settings.bSendInputOnlyWhenFrameAdvances;
++		const double Now = FPlatformTime::Seconds();
+ 		for (auto& MapIt : Instances)
+ 		{
+ 			FInstance& Instance = MapIt.Value;
++			const int32 Frame = Instance.View ? Instance.View->PendingFrame : INDEX_NONE;
++			if (bGateOnFrame && Frame != INDEX_NONE && Frame == Instance.LastSentFrame && Now >= Instance.LastSentSeconds && Now-Instance.LastSentSeconds < 0.1)
++			{
++				continue;
++			}
+ 			FNetworkPredictionDriver<ModelDef>::CallServerRPC(Instance.Driver);
++			Instance.LastSentFrame = Frame;
++			Instance.LastSentSeconds = Now;
+ 		}
+ 	}
+ 
+@@ -61,6 +72,9 @@ private:
+ 	{
+ 		int32 TraceID;
+ 		DriverType* Driver;
++		FNetworkPredictionStateView* View = nullptr;
++		int32 LastSentFrame = INDEX_NONE;
++		double LastSentSeconds = -DBL_MAX;
+ 	};
+ 
+ 	TSortedMap<int32, FInstance, TInlineAllocator<1>> Instances;

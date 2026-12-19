@@ -1,0 +1,57 @@
+diff --git a/Engine/Plugins/Runtime/ReplicationSystemTestPlugin/Source/Private/Tests/Serialization/TestLastResortPropertyNetSerializer.cpp b/Engine/Plugins/Runtime/ReplicationSystemTestPlugin/Source/Private/Tests/Serialization/TestLastResortPropertyNetSerializer.cpp
+index 9f8dc20eac46a0a2b5a2b714ef774b1d08fb4cdd..3fceae033c023cd01ad26bd81605d57004e5211d 100644
+--- a/Engine/Plugins/Runtime/ReplicationSystemTestPlugin/Source/Private/Tests/Serialization/TestLastResortPropertyNetSerializer.cpp
++++ b/Engine/Plugins/Runtime/ReplicationSystemTestPlugin/Source/Private/Tests/Serialization/TestLastResortPropertyNetSerializer.cpp
+@@ -165,6 +165,13 @@ void FTestLastResortPropertyNetSerializer::TestCloneDynamicState()
+ 	{
+ 		return;
+ 	}
++
++	// Custom serializer limits can exceed 64 KiB. Clone the complete allocation,
++	// including when the original is freed before the cloned state is read.
++	FLastResortPropertyNetSerializerConfig LargeConfig = *SerializerConfig;
++	LargeConfig.MaxQuantizedSizeBits = 1U << 22;
++	const FText LargeValue = FText::AsCultureInvariant(FString::ChrN(70000, TEXT('X')));
++	Super::TestCloneDynamicState(&LargeValue, 1, LargeConfig);
+ }
+ 
+ }
+diff --git a/Engine/Source/Runtime/Experimental/GeometryCollectionEngine/Private/GeometryCollection/GeometryCollectionComponent.cpp b/Engine/Source/Runtime/Experimental/GeometryCollectionEngine/Private/GeometryCollection/GeometryCollectionComponent.cpp
+index 0be07eac891d6038bd54347558eb07f3501c9859..7e236e0de8f3090572dac9becfb538f381dd3eb1 100644
+--- a/Engine/Source/Runtime/Experimental/GeometryCollectionEngine/Private/GeometryCollection/GeometryCollectionComponent.cpp
++++ b/Engine/Source/Runtime/Experimental/GeometryCollectionEngine/Private/GeometryCollection/GeometryCollectionComponent.cpp
+@@ -355,7 +355,9 @@ bool  FGeometryCollectionRepStateData::HasChanged(const FGeometryCollectionRepSt
+ 	return (Version == 0) || (BrokenState != BaseData.BrokenState) || (bIsRootAnchored != BaseData.bIsRootAnchored);
+ }
+ 
+-UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_AND_REGISTRY_DELEGATES(GeometryCollectionRepStateData);
++// Retake GC-001: released-piece velocities (416 bits each) exceed the 65535-bit default once ~157 pieces are
++// released together (a shattering pane or a heavily shot wall); Iris splits large states across packets.
++UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_AND_REGISTRY_DELEGATES_WITH_SIZE_OVERRIDE(GeometryCollectionRepStateData, 1u << 20);
+ 
+ bool FGeometryCollectionRepStateData::NetSerialize(FArchive& Ar, class UPackageMap* Map, bool& bOutSuccess)
+ {
+@@ -452,7 +454,9 @@ bool FGeometryCollectionRepDynamicData::HasChanged(const FGeometryCollectionRepD
+ 	return false;
+ }
+ 
+-UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_AND_REGISTRY_DELEGATES(GeometryCollectionRepDynamicData);
++// Retake GC-001: released-piece velocities (416 bits each) exceed the 65535-bit default once ~157 pieces are
++// released together (a shattering pane or a heavily shot wall); Iris splits large states across packets.
++UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_AND_REGISTRY_DELEGATES_WITH_SIZE_OVERRIDE(GeometryCollectionRepDynamicData, 1u << 20);
+ 
+ bool FGeometryCollectionRepDynamicData::NetSerialize(FArchive& Ar, class UPackageMap* Map, bool& bOutSuccess)
+ {
+diff --git a/Engine/Source/Runtime/Net/Iris/Private/Iris/Serialization/LastResortPropertyNetSerializer.cpp b/Engine/Source/Runtime/Net/Iris/Private/Iris/Serialization/LastResortPropertyNetSerializer.cpp
+index 8b62e2c052b0fdcbb22e76a9d8571cb10e18d8ac..eaec93c89bca635d958c864b5a244b6dce30d9a2 100644
+--- a/Engine/Source/Runtime/Net/Iris/Private/Iris/Serialization/LastResortPropertyNetSerializer.cpp
++++ b/Engine/Source/Runtime/Net/Iris/Private/Iris/Serialization/LastResortPropertyNetSerializer.cpp
+@@ -268,7 +268,7 @@ void FLastResortPropertyNetSerializer::CloneDynamicState(FNetSerializationContex
+ 	// Clone captured exports
+ 	FIrisPackageMapExportsUtil::CloneDynamicState(Context, Target.QuantizedExports, Source.QuantizedExports);
+ 
+-	const uint16 ByteCount = static_cast<uint16>(Align((Source.BitCount + 7U)/8U, AllocationAlignment));
++	const uint32 ByteCount = Align((Source.BitCount + 7U)/8U, AllocationAlignment);
+ 
+ 	void* Storage = nullptr;
+ 	if (ByteCount > 0)

@@ -1,0 +1,30 @@
+diff --git a/Engine/Source/Runtime/Net/Iris/Public/Iris/ReplicationSystem/ObjectReplicationBridge.h b/Engine/Source/Runtime/Net/Iris/Public/Iris/ReplicationSystem/ObjectReplicationBridge.h
+index fac8819b43d88c3c83972f5f244529a7b4369ddb..8a2da061d7da42efc0b81b8499ebc73a2129fa8b 100644
+--- a/Engine/Source/Runtime/Net/Iris/Public/Iris/ReplicationSystem/ObjectReplicationBridge.h
++++ b/Engine/Source/Runtime/Net/Iris/Public/Iris/ReplicationSystem/ObjectReplicationBridge.h
+@@ -316,6 +316,12 @@ public:
+ 	/** Set poll frequency on root object and its subobjects. They will be polled on the same frame. */
+ 	IRISCORE_API void SetPollFrequency(FNetRefHandle RootHandle, float PollFrequency);
+ 
++	/** Reference frequency used to turn actor poll frequencies into frame intervals. */
++	float GetMaxTickRate() const { return MaxTickRate; }
++
++	/** Match polling to the effective engine frame ceiling, including fractional server rates. */
++	IRISCORE_API void SetMaxTickRate(float InMaxTickRate);
++
+ 	/** Set the object filter to use for objects of this class and any derived classes without an explicit config. */
+ 	IRISCORE_API void SetClassDynamicFilterConfig(FName ClassPathName, const UE::Net::FNetObjectFilterHandle FilterHandle, FName FilterProfile=NAME_None);
+ 	IRISCORE_API void SetClassDynamicFilterConfig(FName ClassPathName, FName FilterName, FName FilterProfile=NAME_None);
+@@ -516,12 +522,6 @@ protected:
+ 	/** Returns the most relevant description of the client tied to this connection id. */
+ 	[[nodiscard]] IRISCORE_API virtual FString PrintConnectionInfo(uint32 ConnectionId) const;
+ 
+-	/** Current max tick rate set by the engine */
+-	float GetMaxTickRate() const { return MaxTickRate; }
+-
+-	/** Change the max tick rate to match the one from the engine */
+-	IRISCORE_API void SetMaxTickRate(float InMaxTickRate);
+-
+ 	/**
+ 	 * Parses a list of arguments and returns a list of Connection's that match them
+ 	 * Ex: ConnectionId=1 or ConnectionId=1,5,7

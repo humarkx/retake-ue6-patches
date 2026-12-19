@@ -1,0 +1,17 @@
+diff --git a/Engine/Plugins/FX/Niagara/Source/Niagara/Private/NiagaraSceneProxy.cpp b/Engine/Plugins/FX/Niagara/Source/Niagara/Private/NiagaraSceneProxy.cpp
+index 4e4486f9a90377bbc83efced4f1480246720ee78..9455f579bfa25dde0b46982e21f831cf263caf76 100644
+--- a/Engine/Plugins/FX/Niagara/Source/Niagara/Private/NiagaraSceneProxy.cpp
++++ b/Engine/Plugins/FX/Niagara/Source/Niagara/Private/NiagaraSceneProxy.cpp
+@@ -84,6 +84,12 @@ FNiagaraSceneProxy::FNiagaraSceneProxy(const FNiagaraSceneProxyDesc& Desc)
+ 	// Prevent continuous VSM invalidation from the bounds of the primitive.
+ 	bHasDeformableMesh = false;
+ 
++	// Niagara draws no static elements, so a transform update has no static draw lists to rebuild. Without this, every render
++	// transform update (a system following an animated socket, or the bounds-growth UpdateComponentToWorld in
++	// UNiagaraComponent::PostSystemTick_GameThread) queues an empty static mesh rebuild and mesh draw command caching work.
++	// Revisit if FNiagaraSceneProxy ever implements DrawStaticElements.
++	bStaticElementsAlwaysUseProxyPrimitiveUniformBuffer = true;
++
+ 	// Optionally enable GDME for Niagara, any caveats are covered below
+ 	bSupportsParallelGDME = NiagaraSceneProxyPrivate::GParallelGDMEEnabled;
+ 
