@@ -10,7 +10,7 @@ The package covers the maintained engine patches. A full Retake build also needs
 
 ## Get and verify the source
 
-Run these commands in PowerShell from a directory where you want two fresh checkouts. Use Git and the Windows C++ toolchain supported by the pinned engine. [Epic source setup](https://dev.epicgames.com/documentation/en-us/unreal-engine/downloading-source-code-in-unreal-engine)
+Run these commands in PowerShell from a short path such as `D:\src` so generated engine paths fit on Windows. Use Git and the Windows C++ toolchain supported by the pinned engine. [Epic source setup](https://dev.epicgames.com/documentation/en-us/unreal-engine/downloading-source-code-in-unreal-engine)
 
 ```powershell
 git clone --branch ue6-main-d24b059802 --depth 1 https://github.com/humarkx/retake-ue6-patches.git RetakeUE6Patches
@@ -19,6 +19,7 @@ $manifest = Get-Content -LiteralPath (Join-Path $patchRoot 'manifest.json') -Raw
 
 git init UE6-Retake
 Set-Location .\UE6-Retake
+git config core.longpaths true
 git remote add origin $manifest.engineRepository
 git fetch --depth 1 origin $manifest.engineBase
 if ($LASTEXITCODE) { throw 'Could not fetch the pinned Epic revision' }
