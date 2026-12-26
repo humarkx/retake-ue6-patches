@@ -1,0 +1,103 @@
+diff --git a/Engine/Source/Runtime/RenderCore/Private/GPUMessaging.cpp b/Engine/Source/Runtime/RenderCore/Private/GPUMessaging.cpp
+index 0ad278d87ac7687048a7e5a5f4ab46e8b13234b4..8ee013c08c2104acddb019293bb06c80fe460c6d 100644
+--- a/Engine/Source/Runtime/RenderCore/Private/GPUMessaging.cpp
++++ b/Engine/Source/Runtime/RenderCore/Private/GPUMessaging.cpp
+@@ -24,6 +24,10 @@ public:
+ 
+ IMPLEMENT_GLOBAL_SHADER(FClearMessageBufferCS, "/Engine/Private/GPUMessaging.usf", "ClearMessageBuffer", SF_Compute);
+ 
++BEGIN_SHADER_PARAMETER_STRUCT(FGPUMessageReadbackParameters, )
++	RDG_BUFFER_ACCESS(Buffer, ERHIAccess::CopySrc)
++END_SHADER_PARAMETER_STRUCT()
++
+ namespace GPUMessage
+ {
+ 
+@@ -122,8 +126,28 @@ public:
+ 			GPUBufferReadback = new FRHIGPUBufferReadback(TEXT("GPUMessageManager.Readback"));
+ 		}
+ 
+-		AddEnqueueCopyPass(GraphBuilder, GPUBufferReadback, MessageBuffer, 0u);
+-		MessageReadbackBuffersInUse.Add(GPUBufferReadback);
++		// The copy pass is an RDG async task: it re-arms the readback's fence on a worker, possibly after FRDGBuilder::Execute has returned
++		// and the next scene render has started polling. The readback joins the polled list only once its copy has been enqueued.
++		{
++			FScopeLock EnqueuedLock(&EnqueuedCS);
++			MessageReadbackBuffersPending.Add(GPUBufferReadback);
++		}
++
++		FGPUMessageReadbackParameters* PassParameters = GraphBuilder.AllocParameters<FGPUMessageReadbackParameters>();
++		PassParameters->Buffer = MessageBuffer;
++
++		GraphBuilder.AddPass(
++			RDG_EVENT_NAME("EnqueueCopy(%s)", MessageBuffer->Name),
++			PassParameters,
++			ERDGPassFlags::Readback,
++			[this, GPUBufferReadback, SourceBuffer = MessageBuffer](FRDGAsyncTask, FRHICommandList& RHICmdList)
++		{
++			GPUBufferReadback->EnqueueCopy(RHICmdList, SourceBuffer->GetRHI(), 0u);
++
++			FScopeLock EnqueuedLock(&EnqueuedCS);
++			MessageReadbackBuffersPending.RemoveSingleSwap(GPUBufferReadback, EAllowShrinking::No);
++			MessageReadbackBuffersEnqueued.Add(GPUBufferReadback);
++		});
+ 
+ 		MessageBuffer = nullptr;
+ 	}
+@@ -131,6 +155,12 @@ public:
+ private:
+ 	void PollMessages()
+ 	{
++		{
++			FScopeLock EnqueuedLock(&EnqueuedCS);
++			MessageReadbackBuffersInUse.Append(MessageReadbackBuffersEnqueued);
++			MessageReadbackBuffersEnqueued.Reset();
++		}
++
+ 		for (int32 Index = 0; Index < MessageReadbackBuffersInUse.Num();)
+ 		{
+ 			FRHIGPUBufferReadback* GPUBufferReadback = MessageReadbackBuffersInUse[Index];
+@@ -235,10 +265,29 @@ private:
+ 
+ 	void ReleaseRHI() override
+ 	{
++		// Copy passes still in flight hold raw pointers to the readbacks released below.
++		FRDGBuilder::WaitForAsyncExecuteTask();
++
+ 		FScopeLock Lock(&AccessCS);
+ 
+ 		check(MessageBuffer == nullptr);
+ 
++		{
++			FScopeLock EnqueuedLock(&EnqueuedCS);
++
++			for (FRHIGPUBufferReadback* ReadbackBuffer : MessageReadbackBuffersPending)
++			{
++				delete ReadbackBuffer;
++			}
++			MessageReadbackBuffersPending.Empty();
++
++			for (FRHIGPUBufferReadback* ReadbackBuffer : MessageReadbackBuffersEnqueued)
++			{
++				delete ReadbackBuffer;
++			}
++			MessageReadbackBuffersEnqueued.Empty();
++		}
++
+ 		for (FRHIGPUBufferReadback* ReadbackBuffer : MessageReadbackBuffersInUse)
+ 		{
+ 			delete ReadbackBuffer;
+@@ -256,6 +305,13 @@ private:
+ 
+ 	TMap<FMessageId, TSharedPtr<FHandler>> MessageHandlers;
+ 
++	// Guards the two lists below, which the copy pass updates from an RDG async task. Never held across a wait.
++	FCriticalSection EnqueuedCS;
++	// Readbacks taken for a frame whose copy pass has not run yet.
++	TArray<FRHIGPUBufferReadback*, TInlineAllocator<8>> MessageReadbackBuffersPending;
++	// Readbacks whose copy has been enqueued; the next poll moves them to the in-use list.
++	TArray<FRHIGPUBufferReadback*, TInlineAllocator<8>> MessageReadbackBuffersEnqueued;
++
+ 	TArray<FRHIGPUBufferReadback*, TInlineAllocator<8>> MessageReadbackBuffersInUse;
+ 	TArray<FRHIGPUBufferReadback*, TInlineAllocator<8>> MessageReadbackBuffersReady;
+ 	FRDGBuffer* MessageBuffer{};

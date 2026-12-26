@@ -1,9 +1,9 @@
 {
   "engineRepository": "https://github.com/UnrealEngine/UnrealEngine.git",
-  "engineBase": "d24b059802cba6bf25ff7e5d40d4a882c90f2849",
-  "engineBaseTree": "e4bb8ac63f378189534286ae99f8b3cca64b2269",
-  "patchedSourceTree": "4a4435b1db498f2aeaa5368982f0af06296252ab",
-  "sourceFileCount": 46,
+  "engineBase": "d7c63d59c809d85498ead986cbb6af862c734c7e",
+  "engineBaseTree": "fb5fba427b2b5380c909f31bc389885493533d54",
+  "patchedSourceTree": "fef4a585c2015284e7cba3356097f6fbc81575d6",
+  "sourceFileCount": 47,
   "eosSdk": "1.20.0.3-60063259",
   "patches": [
     {
@@ -98,6 +98,13 @@
       "sha256": "89f59e7f275638965213f5f99540314303c4c6dbe40819226acad24bdc609c56",
       "dependencies": [],
       "file": "patches/VSM-001.patch"
+    },
+    {
+      "id": "RHI-001",
+      "purpose": "Queue GPU message readbacks for polling only after the render graph copy pass has enqueued the copy. Wait for asynchronous passes before releasing readbacks to prevent stale messages and a race when polling D3D12 fences.",
+      "sha256": "ff285a3e1e2b8e3b14ffbae8e34cba47961e696f27dc09fb9894704d396f1c86",
+      "dependencies": [],
+      "file": "patches/RHI-001.patch"
     },
     {
       "id": "EOS-001",

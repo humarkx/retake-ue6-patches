@@ -4,9 +4,11 @@ These patches produce an independently maintained modified build of Unreal Engin
 
 ## What this reproduces
 
-The [manifest](manifest.json) lists 15 ordered patches across 46 source files. On Epic's reference commit `d24b059802cba6bf25ff7e5d40d4a882c90f2849`, the verified result is Git tree `4a4435b1db498f2aeaa5368982f0af06296252ab`.
+The [manifest](manifest.json) lists **16 ordered patches across 47 source files**. Applying them to [Epic’s ue6-main commit d7c63d59c8](https://github.com/UnrealEngine/UnrealEngine/commit/d7c63d59c809d85498ead986cbb6af862c734c7e) produces Git tree `fef4a585c2015284e7cba3356097f6fbc81575d6`.
 
-The package covers the maintained engine patches. A full Retake build also needs the Retake project and plugins. The local integration checkout carries a separate lobby-schema fix and workstation tooling, including JetBrains' stock RiderLink. Those are outside this patch package. The EOS vendor archive comes from Epic.
+This release adds [RHI-001](patches/RHI-001.patch). It waits until the render graph has enqueued a GPU message copy before polling the readback. This prevents a race with D3D12 fence updates and keeps stale messages from being delivered twice.
+
+A full Retake build also needs the project, its plugins and a separate lobby-schema fix from the integration checkout. For Rider debugging, install JetBrains’ bundled RiderLink once at engine level. The EOS vendor archive comes from Epic.
 
 ## Install on an existing public ue6-main checkout
 
@@ -23,7 +25,9 @@ The script checks the live public `ue6-main` tip and accepts that commit or a de
 
 The installer verifies SHA-256 hashes and dependencies, applies the series in a temporary Git index, then reverses it to check the original tree. It checks the combined diff against your checkout before staging the verified result. Review with `git -C D:\UE6 diff --cached --stat`. Save the patches on your own branch before making other changes. A rerun recognizes a complete staged or committed series. If Git reports a conflict, partial installation or possible upstream replacement, review that patch against Epic's revision before proceeding.
 
-The manifest's exact tree hashes apply only at the reference commit. On a newer revision the installer checks the forward and reverse results against your source. Review and test that combination before release. To reproduce the historical source in a **separate checkout**, follow the [tagged release guide](https://github.com/humarkx/retake-ue6-patches/tree/ue6-main-d24b059802#readme).
+The manifest's exact tree hashes apply only at the reference commit. On a newer revision the installer checks the forward and reverse results against your source. Review and test that combination before release.
+
+If you installed the [previous 15-patch release](https://github.com/humarkx/retake-ue6-patches/tree/ue6-main-d24b059802), save your work on its own branch first. Run the new installer on a clean, current Epic checkout to apply the complete series once.
 
 ## Install dependencies and the pinned EOS SDK
 
